@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "curlwind"
+version = "0.1.0"
+description = "Topological loop-closure (discrete Burgers-vector) relative-winding constraint generator for Vesuvius Challenge spiral fitting."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Lishishui" }]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "tifffile>=2023.9",
+    "zarr==2.18.7",
+    "numcodecs==0.15.2",
+    "requests>=2.31",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+curlwind = "curlwind.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
