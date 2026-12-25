@@ -466,6 +466,96 @@ def load_umbilicus(
     return Umbilicus(zs=zs, xs=xs, ys=ys)
 
 
+def transform_umbilicus_points(
+    control_points: Sequence[Dict],
+    transformation_matrix: Sequence[Sequence[float]],
+) -> Umbilicus:
+    """Apply an official 3x4 affine transformation matrix to umbilicus control points."""
+    M = np.asarray(transformation_matrix, dtype=np.float64)
+    if M.shape != (3, 4):
+        raise ValueError(f"Expected 3x4 transformation_matrix, got {M.shape}")
+    pts = np.array(
+        [[float(p["x"]), float(p["y"]), float(p["z"]), 1.0] for p in control_points],
+        dtype=np.float64,
+    )
+    out = pts @ M.T  # (N, 3): x, y, z
+    order = np.argsort(out[:, 2])
+    out = out[order]
+    return Umbilicus(zs=out[:, 2], xs=out[:, 0], ys=out[:, 1])
+
+
+def load_transformed_umbilicus(
+    umbilicus_key_or_url: str | Path,
+    transform_key_or_url: str | Path,
+    *,
+    cache_dir: Optional[Path] = None,
+    fallback_cache_dirs: Sequence[Path] = DEFAULT_FALLBACK_CACHES,
+) -> Umbilicus:
+    """Load a published umbilicus JSON and map it through an official S3 transform.json."""
+    def _read_json(src: str | Path) -> Dict:
+        s = str(src)
+        p = Path(s)
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+        url = s if s.startswith(("http://", "https://")) else f"{DEFAULT_S3_BASE}/{s.lstrip('/')}"
+        raw = fetch_url_bytes(url, cache_dir=cache_dir, fallback_cache_dirs=fallback_cache_dirs)
+        assert raw is not None
+        return json.loads(raw.decode("utf-8"))
+
+    umb_doc = _read_json(umbilicus_key_or_url)
+    tf_doc = _read_json(transform_key_or_url)
+    return transform_umbilicus_points(umb_doc["control_points"], tf_doc["transformation_matrix"])
+
+
+def estimate_umbilicus_from_pyramid(
+    zarr_prefix_or_url: str,
+    z_target_lo: float,
+    z_target_hi: float,
+    *,
+    z_scale: float,
+    xy_scale: float,
+    threshold: float = 20.0,
+    cache_dir: Optional[Path] = None,
+    fallback_cache_dirs: Sequence[Path] = DEFAULT_FALLBACK_CACHES,
+) -> Umbilicus:
+    """100%-blind linear centerline from a coarse multiscale CT pyramid level (e.g. L5)."""
+    vol = S3ZarrVolume(
+        zarr_prefix_or_url,
+        cache_dir=cache_dir,
+        fallback_cache_dirs=fallback_cache_dirs,
+    )
+    lz0 = max(0, int(math.floor(z_target_lo / z_scale)) - 2)
+    lz1 = min(vol.shape[0], int(math.ceil(z_target_hi / z_scale)) + 3)
+    slab = vol.read_box(lz0, lz1, 0, vol.shape[1], 0, vol.shape[2])
+
+    zs, xs, ys = [], [], []
+    for iz in range(slab.shape[0]):
+        mask = slab[iz] > threshold
+        if int(mask.sum()) >= 50:
+            yy, xx = np.nonzero(mask)
+            zs.append((lz0 + iz + 0.5) * float(z_scale))
+            xs.append((float(xx.mean()) + 0.5) * float(xy_scale))
+            ys.append((float(yy.mean()) + 0.5) * float(xy_scale))
+
+    if not zs:
+        zm = 0.5 * (z_target_lo + z_target_hi)
+        return Umbilicus(
+            zs=np.array([zm - 40.0, zm + 40.0], dtype=np.float64),
+            xs=np.full(2, 0.5 * vol.shape[2] * xy_scale, dtype=np.float64),
+            ys=np.full(2, 0.5 * vol.shape[1] * xy_scale, dtype=np.float64),
+        )
+
+    z_arr = np.asarray(zs, dtype=np.float64)
+    x_arr = np.asarray(xs, dtype=np.float64)
+    y_arr = np.asarray(ys, dtype=np.float64)
+    zg = np.array([z_target_lo - 40.0, z_target_hi + 40.0], dtype=np.float64)
+    if z_arr.size >= 2:
+        px = np.polyfit(z_arr, x_arr, 1)
+        py = np.polyfit(z_arr, y_arr, 1)
+        return Umbilicus(zs=zg, xs=np.polyval(px, zg), ys=np.polyval(py, zg))
+    return Umbilicus(zs=zg, xs=np.full(2, x_arr[0]), ys=np.full(2, y_arr[0]))
+
+
 def estimate_umbilicus_from_ct(
     ct_slab: np.ndarray,
     z0: int,

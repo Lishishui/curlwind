@@ -1,6 +1,6 @@
 """curlwind: Topological loop-closure relative-winding constraint generator."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .detector import (
     CrossingVolume,
@@ -14,6 +14,11 @@ from .export_villa import (
     export_vc3d_point_collections,
     export_winding_inference_crossings,
     verify_winding_inference_store,
+)
+from .io_s3 import (
+    estimate_umbilicus_from_pyramid,
+    load_transformed_umbilicus,
+    transform_umbilicus_points,
 )
 from .polar import PolarSlab, estimate_local_slopes, resample_to_polar
 from .topology import (
@@ -54,4 +59,7 @@ __all__ = [
     "export_vc3d_point_collections",
     "fit_winding_field",
     "evaluate_winding_field",
+    "load_transformed_umbilicus",
+    "transform_umbilicus_points",
+    "estimate_umbilicus_from_pyramid",
 ]

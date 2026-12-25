@@ -117,13 +117,18 @@ def export_winding_inference_crossings(
     output_dir: str | Path,
     *,
     shard_name: str = "shard_0000",
+    max_rays_per_shard: Optional[int] = None,
     coordinate_space: str = "reference zarr scale-0 voxels",
     coord_scale: float = 1.0,
     source_cache: str = "curlwind",
     extra_metadata: Optional[Dict[str, Any]] = None,
     overwrite: bool = True,
 ) -> Dict[str, Any]:
-    """Export certified rays as a villa-native winding_inference_crossings v1 store."""
+    """Export certified rays as a villa-native winding_inference_crossings v1 store.
+
+    When ``max_rays_per_shard`` is set, rays are split across ``shard_0000``,
+    ``shard_0001``, ... matching ScrollPrize/villa multi-shard concatenation.
+    """
     t0 = time.monotonic()
     out = Path(output_dir).resolve()
     if out.exists():
@@ -134,77 +139,94 @@ def export_winding_inference_crossings(
     tmp = out.parent / f".{out.name}.tmp.{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)
-    shard_dir = tmp / shard_name
-    shard_dir.mkdir(parents=True, exist_ok=True)
+    tmp.mkdir(parents=True, exist_ok=True)
 
     valid_rays = [r for r in rays if r.r_crossings.size >= 2]
-    n_rays = len(valid_rays)
-    origins = np.empty((n_rays, 3), dtype=np.float32)
-    steps = np.empty((n_rays, 3), dtype=np.float32)
-    offsets = np.zeros(n_rays + 1, dtype=np.int64)
-    seed_w = np.zeros(n_rays, dtype=np.int16)
+    if max_rays_per_shard is not None and max_rays_per_shard > 0 and len(valid_rays) > max_rays_per_shard:
+        groups = [
+            (f"shard_{idx:04d}", valid_rays[i : i + max_rays_per_shard])
+            for idx, i in enumerate(range(0, len(valid_rays), max_rays_per_shard))
+        ]
+    else:
+        groups = [(shard_name, valid_rays)]
 
-    t_list: List[np.ndarray] = []
-    lv_list: List[np.ndarray] = []
-    conf_list: List[np.ndarray] = []
-    cursor = 0
-    for i, r in enumerate(valid_rays):
-        cs = float(coord_scale)
-        origins[i, 0] = r.z * cs
-        origins[i, 1] = r.y0 * cs
-        origins[i, 2] = r.x0 * cs
-        steps[i, 0] = 0.0
-        steps[i, 1] = float(np.sin(r.theta))
-        steps[i, 2] = float(np.cos(r.theta))
-        t_vals = (r.r_crossings.astype(np.float64) * cs).astype(np.float32)
-        if np.any(np.diff(t_vals) <= 0.0):
-            raise ValueError(f"Ray {i} has non-ascending crossing_t values")
-        lv_vals = r.levels.astype(np.int16)
-        if np.any(np.diff(lv_vals) <= 0):
-            raise ValueError(f"Ray {i} has non-ascending crossing_level values")
-        t_list.append(t_vals)
-        lv_list.append(lv_vals)
-        conf_list.append(r.edge_confidences.astype(np.float32))
-        cursor += int(t_vals.size)
-        offsets[i + 1] = cursor
+    shard_manifests: List[Dict[str, Any]] = []
+    all_conf_list: List[np.ndarray] = []
+    total_rays = 0
+    total_crossings = 0
+    cs = float(coord_scale)
 
-    crossing_t = np.concatenate(t_list) if t_list else np.empty(0, dtype=np.float32)
-    crossing_level = np.concatenate(lv_list) if lv_list else np.empty(0, dtype=np.int16)
-    edge_conf = np.concatenate(conf_list) if conf_list else np.empty(0, dtype=np.float32)
+    for s_name, s_rays in groups:
+        t_s = time.monotonic()
+        shard_dir = tmp / s_name
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        n_rays = len(s_rays)
+        origins = np.empty((n_rays, 3), dtype=np.float32)
+        steps = np.empty((n_rays, 3), dtype=np.float32)
+        offsets = np.zeros(n_rays + 1, dtype=np.int64)
+        seed_w = np.zeros(n_rays, dtype=np.int16)
 
-    arrays = {
-        "ray_origin_zyx": _save_array(shard_dir, "ray_origin_zyx", origins),
-        "ray_step_zyx": _save_array(shard_dir, "ray_step_zyx", steps),
-        "crossing_offsets": _save_array(shard_dir, "crossing_offsets", offsets),
-        "crossing_t": _save_array(shard_dir, "crossing_t", crossing_t),
-        "crossing_level": _save_array(shard_dir, "crossing_level", crossing_level),
-        "seed_winding": _save_array(shard_dir, "seed_winding", seed_w),
-    }
-    lengths = np.diff(offsets)
+        t_list: List[np.ndarray] = []
+        lv_list: List[np.ndarray] = []
+        cursor = 0
+        for i, r in enumerate(s_rays):
+            origins[i, 0] = r.z * cs
+            origins[i, 1] = r.y0 * cs
+            origins[i, 2] = r.x0 * cs
+            steps[i, 0] = 0.0
+            steps[i, 1] = float(np.sin(r.theta))
+            steps[i, 2] = float(np.cos(r.theta))
+            t_vals = (r.r_crossings.astype(np.float64) * cs).astype(np.float32)
+            if np.any(np.diff(t_vals) <= 0.0):
+                raise ValueError(f"Ray {i} in {s_name} has non-ascending crossing_t values")
+            lv_vals = r.levels.astype(np.int16)
+            if np.any(np.diff(lv_vals) <= 0):
+                raise ValueError(f"Ray {i} in {s_name} has non-ascending crossing_level values")
+            t_list.append(t_vals)
+            lv_list.append(lv_vals)
+            all_conf_list.append(r.edge_confidences.astype(np.float32))
+            cursor += int(t_vals.size)
+            offsets[i + 1] = cursor
+
+        crossing_t = np.concatenate(t_list) if t_list else np.empty(0, dtype=np.float32)
+        crossing_level = np.concatenate(lv_list) if lv_list else np.empty(0, dtype=np.int16)
+        arrays = {
+            "ray_origin_zyx": _save_array(shard_dir, "ray_origin_zyx", origins),
+            "ray_step_zyx": _save_array(shard_dir, "ray_step_zyx", steps),
+            "crossing_offsets": _save_array(shard_dir, "crossing_offsets", offsets),
+            "crossing_t": _save_array(shard_dir, "crossing_t", crossing_t),
+            "crossing_level": _save_array(shard_dir, "crossing_level", crossing_level),
+            "seed_winding": _save_array(shard_dir, "seed_winding", seed_w),
+        }
+        lengths = np.diff(offsets)
+        sm = {
+            "name": s_name,
+            "source_signature": {"generator": "curlwind", "coord_scale": cs},
+            "num_source_rays": int(n_rays),
+            "num_available_rays": int(n_rays),
+            "num_retained_rays": int(n_rays),
+            "num_crossings": int(crossing_t.size),
+            "crossings_per_ray": {
+                "min": int(lengths.min()) if lengths.size else 0,
+                "median": float(np.median(lengths)) if lengths.size else 0.0,
+                "max": int(lengths.max()) if lengths.size else 0,
+            },
+            "elapsed_seconds": float(time.monotonic() - t_s),
+            "arrays": arrays,
+        }
+        (shard_dir / "manifest.json").write_text(
+            json.dumps(sm, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        shard_manifests.append(sm)
+        total_rays += n_rays
+        total_crossings += int(crossing_t.size)
+
+    edge_conf = np.concatenate(all_conf_list) if all_conf_list else np.empty(0, dtype=np.float32)
     elapsed = time.monotonic() - t0
-    shard_manifest = {
-        "name": shard_name,
-        "source_signature": {"generator": "curlwind", "coord_scale": float(coord_scale)},
-        "num_source_rays": int(n_rays),
-        "num_available_rays": int(n_rays),
-        "num_retained_rays": int(n_rays),
-        "num_crossings": int(crossing_t.size),
-        "crossings_per_ray": {
-            "min": int(lengths.min()) if lengths.size else 0,
-            "median": float(np.median(lengths)) if lengths.size else 0.0,
-            "max": int(lengths.max()) if lengths.size else 0,
-        },
-        "elapsed_seconds": float(elapsed),
-        "arrays": arrays,
-    }
-    (shard_dir / "manifest.json").write_text(
-        json.dumps(shard_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-
     source_attrs: Dict[str, Any] = {
         "generator": "curlwind",
-        "coord_scale": float(coord_scale),
-        "method": "discrete_burgers_loop_closure",
+        "coord_scale": cs,
+        "method": "discrete_burgers_loop_closure_v2",
     }
     if extra_metadata:
         source_attrs.update(extra_metadata)
@@ -217,16 +239,15 @@ def export_winding_inference_crossings(
         "source_cache": source_cache,
         "source_identity": _canonical_digest(source_attrs),
         "source_attributes": source_attrs,
-        "num_rays": int(n_rays),
-        "num_crossings": int(crossing_t.size),
-        "shards": [shard_manifest],
+        "num_rays": int(total_rays),
+        "num_crossings": int(total_crossings),
+        "shards": shard_manifests,
         "elapsed_seconds": float(elapsed),
     }
     manifest["fingerprint"] = _manifest_fingerprint(manifest)
     (tmp / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    # Optional curlwind sidecar (ignored by WindingInferenceStore)
     np.save(tmp / "curlwind_edge_confidence.npy", edge_conf, allow_pickle=False)
 
     os.replace(tmp, out)

@@ -16,12 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from benchmarks.run_real_benchmarks import _umbilicus_from_mesh, build_gt_ray_table
+from benchmarks.run_real_benchmarks import (
+    PHERC0139_TF_KEY,
+    PHERC0139_UMB_KEY,
+    PHERC1667_PYRAMID_L5,
+    build_gt_ray_table,
+)
 from curlwind.detector import extract_ray_crossings
 from curlwind.io_s3 import (
     S3ZarrVolume,
+    estimate_umbilicus_from_pyramid,
     load_lasagna_slab,
     load_tifxyz,
+    load_transformed_umbilicus,
     load_umbilicus,
 )
 from curlwind.polar import estimate_local_slopes, resample_to_polar
@@ -81,17 +88,17 @@ def fig1_burgers_loop_closure(ct139, m7139, meshes139):
     """Real PHerc0139_R1 compressed region: CT+m7, Burgers defects, raw vs split rays."""
     z_vals = np.arange(5152, 5216, 4, dtype=np.float64)
     z0, z1, y0, y1, x0, x1 = int(z_vals[0]) - 2, int(z_vals[-1]) + 3, 3968, 4352, 2688, 3328
-    umb = _umbilicus_from_mesh(meshes139[25], z_vals)
+    umb = load_transformed_umbilicus(PHERC0139_UMB_KEY, PHERC0139_TF_KEY)
     slab = resample_to_polar(
         ct139.read_box(z0, z1, y0, y1, x0, x1),
         (z0, y0, x0),
         umb,
         z_values=z_vals,
-        theta_start=1.12,
-        theta_end=1.82,
+        theta_start=1.14,
+        theta_end=1.86,
         dtheta=0.008,
-        r_start=580.0,
-        r_end=790.0,
+        r_start=595.0,
+        r_end=810.0,
         dr=0.5,
         m7_box=m7139.read_box(z0, z1, y0, y1, x0, x1).astype(np.float32) / 255.0,
     )
@@ -146,24 +153,31 @@ def fig1_burgers_loop_closure(ct139, m7139, meshes139):
                     alpha=0.7,
                 )
     def_x, def_y = [], []
+    gh_x, gh_y = [], []
     for it in range(slab.shape[1]):
         rp = cv.r_cross[iz][it]
         hd = bf.has_burgers_1step[iz][it] | bf.has_burgers_multi[iz][it] | bf.has_corner_defect[iz][it]
+        hg = bf.has_ct_ghost[iz][it]
         for k in range(hd.size):
+            th = slab.thetas[it]
             if hd[k]:
-                th = slab.thetas[it]
-                ax.plot([th, th], [rp[k], rp[k + 1]], color=C_DEF, lw=1.5, alpha=0.85)
+                ax.plot([th, th], [rp[k], rp[k + 1]], color=C_DEF, lw=1.5, alpha=0.88)
                 def_x.append(th)
                 def_y.append(0.5 * (rp[k] + rp[k + 1]))
+            elif hg[k]:
+                ax.plot([th, th], [rp[k], rp[k + 1]], color="#f97316", lw=1.3, alpha=0.72)
+                gh_x.append(th)
+                gh_y.append(0.5 * (rp[k] + rp[k + 1]))
     if def_x:
         ax.scatter(def_x, def_y, s=14, marker="x", color="#fef08a", linewidths=0.9, zorder=5)
-    ax.set_title("(b) Burgers Defects |B|>0 Pinpoint Real Dropouts")
+    ax.set_title("(b) Burgers |B|>0 & CT Ghost-Sheet Guard")
     ax.set_xlabel("Polar angle θ (rad)")
     ax.set_ylabel("Radius r (voxels)")
     ax.legend(
         handles=[
             Line2D([0], [0], color="#14b8a6", lw=1.2, label="DP tangential matches"),
             Line2D([0], [0], color=C_DEF, lw=1.8, marker="x", ms=4, mfc="#fef08a", mec="#fef08a", label="|B|>0 defect edge"),
+            Line2D([0], [0], color="#f97316", lw=1.6, label="CT ghost-sheet guard"),
         ],
         loc="lower right",
         facecolor="white",
@@ -287,7 +301,7 @@ def fig2_pherc0139_benchmarks(res):
                     ha="center", va="bottom", fontsize=7.5, fontweight="bold")
     # Annotate Burgers precision in-plot
     ax.text(0.5, 0.91,
-            f"Burgers |B|>0 precision:\nR2 = {r2['defect_detection']['burgers_flagged_precision_pct']:.1f}%  |  "
+            f"Burgers+CT ghost precision:\nR2 = {r2['defect_detection']['burgers_flagged_precision_pct']:.1f}%  |  "
             f"R1 = {r1['defect_detection']['burgers_flagged_precision_pct']:.1f}%",
             transform=ax.transAxes, ha="center", va="top", fontsize=7.8,
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor=C_CW, lw=0.9))
@@ -323,7 +337,9 @@ def fig3_pherc1667_lasagna(res):
     }
     z_vals = np.arange(3984, 4018, 2, dtype=np.float64)
     z0, z1, y0, y1, x0, x1 = 3980, 4020, 2600, 2980, 1300, 1700
-    umb = _umbilicus_from_mesh(meshes[28], z_vals)
+    umb = estimate_umbilicus_from_pyramid(
+        PHERC1667_PYRAMID_L5, float(z_vals[0]), float(z_vals[-1]), z_scale=8.0, xy_scale=8.0
+    )
     las = load_lasagna_slab(
         "PHerc1667/representations/predictions/lasagna/20251217075048-lasagna-20260419180421-L2/PHerc1667-20251217075048-lasagna-20260724.lasagna.json",
         ct_vol.shape, z0, z1, y0, y1, x0, x1,
@@ -438,17 +454,17 @@ def fig4_downstream_winding_fit(res, ct139, m7139, meshes139):
     # Compute visual iso-winding contours on PHerc0139_R2 using curlwind_full
     z_vals = np.arange(2848, 2912, 4, dtype=np.float64)
     z0, z1, y0, y1, x0, x1 = int(z_vals[0]) - 2, int(z_vals[-1]) + 3, 2560, 3260, 2176, 2720
-    umb = _umbilicus_from_mesh(meshes139[25], z_vals)
+    umb = load_transformed_umbilicus(PHERC0139_UMB_KEY, PHERC0139_TF_KEY)
     slab = resample_to_polar(
         ct139.read_box(z0, z1, y0, y1, x0, x1),
         (z0, y0, x0),
         umb,
         z_values=z_vals,
-        theta_start=-2.95,
-        theta_end=-2.10,
+        theta_start=-3.02,
+        theta_end=-2.05,
         dtheta=0.008,
-        r_start=470.0,
-        r_end=680.0,
+        r_start=405.0,
+        r_end=625.0,
         dr=0.5,
         m7_box=m7139.read_box(z0, z1, y0, y1, x0, x1).astype(np.float32) / 255.0,
     )

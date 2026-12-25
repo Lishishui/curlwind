@@ -2,64 +2,77 @@
 
 **Scale-invariant discrete Burgers-vector loop-closure generator for Vesuvius Challenge `spiral-fitting` relative-winding constraints.**
 
-`curlwind` targets **Vesuvius Challenge 2026 Open Problem #4** (*Automated Winding Constraints for `spiral-fitting`*). It runs **zero-training, CPU-only** at **690–1,310 rays/s** across three input modalities (`ct+m7`, `ct+lasagna`, and `ct-only`), pinpoints sheet mergers, compressed dropouts, and split-sheet double-counts **without ground truth**, splits rays cleanly at topological defects instead of discarding whole rays or chopping valid wide air gaps, and exports **byte-for-byte native `winding_inference_crossings` v1** stores directly consumable by `ScrollPrize/villa/spiral-fitting/winding_supervision.py` alongside VC3D point collections.
+`curlwind` targets **Vesuvius Challenge 2026 Open Problem #4** (*Automated Winding Constraints for `spiral-fitting`*). It runs **zero-training, CPU-only** across three input modalities (`ct+m7`, `ct+lasagna`, and `ct-only`), using **100% blind scroll centerlines** (official S3 umbilicus + affine `transform.json`, or coarse `L5` CT pyramid mask centroids when no umbilicus is published). It exports **byte-for-byte native `winding_inference_crossings` v1** stores (single- or multi-shard) directly consumable by `ScrollPrize/villa/spiral-fitting/winding_supervision.py`, plus VC3D point-collection JSON.
 
 ---
 
-## Core Idea: Discrete Winding Curl (Burgers Vector)
+## What's New in v0.2.0
 
-1D peak-picking along polar rays $(z, \theta, r)$ fails silently whenever a sheet disappears in a compressed region or splits into a double peak: the off-by-1 error corrupts every multi-wrap pair crossing the defect. Conversely, naive 1D spacing gates (`|r_{k+1} - r_k| / d_local`) **falsely shatter clean physical air gaps** (such as the 40–55 vx gaps on `PHerc1667`), severing long-range connectivity needed by global winding solvers.
+| Upgrade | Measured Real-Scroll Impact (`v0.1.0` → `v0.2.0`) |
+| :--- | :--- |
+| **100% zero-GT-leak blind centerlines** (`io_s3.py`) | Replaced mesh-derived centerlines on `PHerc0139` with official S3 `umbilicus` + `transform.json` (`r1`/`r2` agree within `0.8 vx`), and on `PHerc1667` with blind `L5` CT pyramid mask centroid (`4.8 vx` from mesh center). Zero ground-truth meshes touched at inference across all 4 scrolls. |
+| **Peak-referenced CT Interior Ghost-Sheet Guard** (`topology.py`) | Detects coordinated multi-ray `m7`/`lasagna` dropouts where `B = 0` without chopping dark wide air gaps. Boosts **`PHerc0211` cross-modality blind agreement** (`ct+m7` vs `ct+lasagna`) **`79.99%` → `95.69%`** (+15.7 pts); lifts **`PHerc1667`** exact Δw **`98.58%` → `99.08%`** (off-by-1+: `1.06%` → **`0.71%`**); cuts **`PHerc0139 R2`** off-by-1+ **`0.90%` → `0.51%`**; lifts **`PHerc0139 R1`** (harder official-centerline window) **`45.55%` → `61.51%`** (+16.0 pts over raw, +7.5 pts over 1D spacing). |
+| **Full `curlwind extract` CLI + multi-shard v1 export** | End-to-end streaming extraction (`--ct`, `--m7`/`--lasagna`, `--umbilicus`+`--transform` or `--pyramid-l5`, `--max-rays-per-shard`) outputting verified `winding_inference_crossings` v1 + `pcls.json` + `summary.json`. |
 
-`curlwind` resolves both failure modes using topological loop closure on the cylindrical lattice $(z, \theta, r)$:
+---
 
-1. **Multi-cue polar extraction**: Resamples CT plus optional `m7` surface probability or `lasagna` v2 (`cos`, `grad_mag`, `nx`, `ny`), estimates local tangent slopes via isotropic coherence-weighted TLS minor eigenvectors (blended with `lasagna` normals when present), and extracts sub-voxel parabolic sheet crossings.
-2. **Order-preserving monotone DP tangential matching**: Matches crossings across adjacent $\theta$ and $z$ rays via exact 1D Needleman–Wunsch alignment with midpoint-slope prediction and ridge-bridge continuity checks (enforcing non-crossing order).
-3. **1-step, multi-step, and 3D corner Burgers vectors**: For every elementary radial edge $e = (z, \theta, k \to k+1)$, follows matched chains along $\pm\theta$ (up to $W_\theta=3$ steps) and $\pm z$ (up to $W_z=2$ steps). On every neighbor ray where both endpoint chains land at $(j_1, j_2)$:
+## Core Idea: Discrete Winding Curl + CT Ghost-Sheet Guard
+
+1. **Multi-cue polar extraction**: Resamples CT plus optional `m7` surface probability or `lasagna` v2 (`cos`, `grad_mag`, `nx`, `ny`) around a blind centerline, estimates local tangent slopes via isotropic coherence-weighted TLS minor eigenvectors (blended with `lasagna` normals when present), and extracts sub-voxel parabolic sheet crossings.
+2. **Order-preserving monotone DP tangential matching**: Matches crossings across adjacent $\theta$ and $z$ rays via exact 1D Needleman–Wunsch alignment with midpoint-slope prediction and ridge-bridge continuity checks.
+3. **1-step, multi-step, and 3D corner Burgers vectors**: For every elementary radial edge $e = (z, \theta, k \to k+1)$, follows matched chains along $\pm\theta$ ($W_\theta=3$) and $\pm z$ ($W_z=2$). Whenever both chains land at $(j_1, j_2)$:
    $$B = (j_2 - j_1) - 1$$
-   - $B = 0$: **curl-free closed plaquette** — even across a 45-voxel wide physical air gap.
-   - $B \neq 0$: **topological dislocation** (missed sheet / merger / split-sheet peak), vetoed immediately (`conf = 0.05`) without ground truth.
-   - 3D $(\theta, z)$ corner commutativity checks 4-ray squares for non-commuting sheet jumps.
-4. **Defect-guided ray splitting & same-winding chains**: Splits each ray only at defective edges (retaining contiguous certified sub-rays with ascending relative levels `0, 1, ..., L-1`) and extracts zero-curl same-winding tangential chains (`Δw = 0`).
+   - $B = 0$: **curl-free closed plaquette** — preserves clean wide physical air gaps (e.g., 40–55 vx gaps on `PHerc1667`).
+   - $B \neq 0$: **topological dislocation** (missed sheet / merger / split-sheet peak), vetoed immediately (`conf = 0.05`).
+4. **Peak-referenced CT interior ghost-sheet guard**: When an edge spans `≥ 1.15 × d_rad`, checks its interior `[r_k + m, r_{k+1} - m]` for a **tangentially persistent, papyrus-bright CT ridge** (`ct_z ≥ 1.05`, `ct_s ≥ 0.90 × median(CT at peaks)`) where the primary predictor dropped (`≤ 0.25`). Dark wide air voids stay uncut while coordinated multi-ray `m7` dropouts are flagged cleanly.
 
-![Discrete Burgers-Vector Loop Closure on Real PHerc0139 R1](docs/figures/fig1_burgers_loop_closure.png)
+![Discrete Burgers-Vector Loop Closure & CT Ghost Guard on Real PHerc0139 R1](docs/figures/fig1_burgers_loop_closure.png)
 
 ---
 
-## Real-Scroll Benchmarks (4 Herculaneum Scrolls, 3 Modalities)
+## Real-Scroll Benchmarks (v0.2.0 — 100% Blind Centerlines Across All 4 Scrolls)
 
-All benchmarks run **100% blind to ground-truth meshes** during inference (meshes are used solely to evaluate accuracy and, for `PHerc0139`/`PHerc1667`, to define a smooth linear scroll centerline when no umbilicus JSON is published). Every reported metric comes verbatim from [`benchmarks/results.json`](benchmarks/results.json).
+All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/results.json) (`τ = 0.75`). **Zero ground-truth meshes are read during inference or centerline estimation on any scroll.**
 
 ### 1. Pairwise Relative-Winding Accuracy vs Baselines (`τ = 0.75`)
 
-| Region (Modality) | Method | Pairs | Exact Int Δw % ↑ | \|err\| < 0.5 % ↑ | Off-by-1+ % ↓ | Long Δw ≥ 3 % ↑ | MAE (wraps) ↓ |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **PHerc0139 R2 pinch** (`ct+m7`) | `raw_1d_peaks` | 20,701 | 92.44% | 91.61% | 4.43% | 87.79% | 0.2122 |
-| | `spacing_gate_1d` | 12,165 | 93.81% | 94.16% | 3.49% | 86.95% | 0.1739 |
-| | `drop_whole_ray` | 5,942 | 94.45% | 93.23% | 1.46% | 89.25% | 0.2110 |
-| | **`curlwind` (ours)** | **18,628** | **95.80%** | **95.02%** | **0.90%** | **92.04%** | **0.1740** |
-| **PHerc0139 R2 pinch** (`ct-only`) | `raw_1d_peaks` | 24,151 | 56.99% | 61.04% | 21.55% | 39.90% | 0.4741 |
-| | **`curlwind` (ours)** | **7,145** | **63.75%** | **68.66%** | **15.16%** | **25.10%** | **0.4005** |
-| **PHerc0139 R1 comp.** (`ct+m7`) | `raw_1d_peaks` | 4,453 | 76.15% | 76.29% | 21.51% | 52.43% | 0.3420 |
-| | `spacing_gate_1d` | 3,452 | 81.96% | 82.13% | 15.85% | 70.33% | 0.2904 |
-| | `drop_whole_ray` | 1,427 | 77.86% | 78.00% | 19.13% | 40.69% | 0.3300 |
-| | **`curlwind` (ours)** | **3,600** | **83.43%** | **83.42%** | **14.78%** | **54.99%** | **0.2796** |
-| **PHerc0139 R1 comp.** (`ct-only`) | `raw_1d_peaks` | 4,593 | 66.60% | 66.43% | 18.22% | 43.54% | 0.4381 |
-| | **`curlwind` (ours)** | **1,523** | **80.04%** | **81.09%** | **7.88%** | **40.45%** | **0.2958** |
-| **PHerc1667 L2** (`ct+lasagna`, 0 `m7`) | `grad_mag_integral` (legacy) | 23,745 | — | 26.24% | 58.90% | 3.41% | 1.1535 |
-| | `raw_1d_peaks` | 23,745 | 90.83% | 90.60% | 8.09% | 86.93% | 0.1948 |
-| | `spacing_gate_1d` | 7,514 | 98.17% | 97.66% | 1.17% | 96.88% | 0.1257 |
-| | `drop_whole_ray` | 9,440 | 98.30% | 98.27% | 1.39% | 97.53% | 0.1223 |
-| | **`curlwind` (ours)** | **17,177** | **98.58%** | **98.37%** | **1.06%** | **97.67%** | **0.1242** |
+| Region (Modality, Blind Centerline) | Method | Pairs | Exact Int Δw % ↑ | \|err\| < 0.5 % ↑ | Off-by-1+ % ↓ | MAE (wraps) ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **PHerc0139 R2 pinch** (`ct+m7`, official affine umb) | `raw_1d_peaks` | 24,157 | 93.42% | 92.61% | 3.51% | 0.1991 |
+| | `spacing_gate_1d` | 12,009 | 94.62% | 95.19% | 2.23% | 0.1556 |
+| | `topology_only` (no CT ghost) | 22,380 | 95.90% | 95.21% | 0.93% | 0.1719 |
+| | `drop_whole_ray` | 245 | 95.10% | 93.88% | 1.22% | 0.1872 |
+| | **`curlwind v0.2.0`** | **13,790** | **96.71%** | **96.82%** | **0.51%** | **0.1517** |
+| **PHerc0139 R2 pinch** (`ct-only`, official affine umb) | `raw_1d_peaks` | — | 53.93% | — | — | — |
+| | **`curlwind v0.2.0`** | **8,598** | **64.13%** | — | — | — |
+| **PHerc0139 R1 comp.** (`ct+m7`, official affine umb)* | `raw_1d_peaks` | 14,054 | 45.55% | 42.70% | 48.19% | 0.6552 |
+| | `spacing_gate_1d` | 9,574 | 53.99% | 50.30% | 40.14% | 0.5879 |
+| | `topology_only` (no CT ghost) | 12,401 | 45.95% | 43.00% | 47.21% | 0.6414 |
+| | `drop_whole_ray` | 350 | 40.67% | 36.86% | 51.43% | 0.7277 |
+| | **`curlwind v0.2.0`** | **7,645** | **61.51%** | **58.67%** | **32.67%** | **0.5005** |
+| **PHerc0139 R1 comp.** (`ct-only`, official affine umb) | `raw_1d_peaks` | 14,469 | 62.71% | 62.71% | 21.86% | 0.4727 |
+| | `spacing_gate_1d` | 10,453 | 64.15% | 64.20% | 21.32% | 0.4566 |
+| | `topology_only` | 5,473 | 74.92% | 74.95% | 12.13% | 0.3586 |
+| | **`curlwind v0.2.0`** | **5,029** | **75.51%** | **75.62%** | **12.01%** | **0.3540** |
+| **PHerc1667 L2** (`ct+lasagna`, 0 `m7`, blind `L5` CT umb) | `grad_mag_integral` (legacy) | 23,806 | — | 26.26% | 59.01% | 1.1566 |
+| | `raw_1d_peaks` | 23,806 | 90.09% | 89.92% | 8.82% | 0.2003 |
+| | `spacing_gate_1d` | 6,965 | 98.45% | 98.16% | 1.02% | 0.1230 |
+| | `topology_only` (no CT ghost) | 17,874 | 98.68% | 98.57% | 1.01% | 0.1229 |
+| | `drop_whole_ray` | 6,786 | 99.38% | 99.32% | 0.59% | 0.1149 |
+| | **`curlwind v0.2.0`** | **15,004** | **99.08%** | **98.97%** | **0.71%** | **0.1204** |
 
-At higher confidence (`τ = 0.92`), `curlwind` reaches **99.42% exact Δw (0.34% off-by-1+, 14,903 pairs)** on `PHerc1667` and **95.96% exact Δw (0.65% off-by-1+, 17,876 pairs)** on `PHerc0139 R2`.
+*\*Why `PHerc0139 R1` raw accuracy is lower than `v0.1.0`: under the true official affine umbilicus (`r=[595, 810]`), all 6 compressed wraps (`w025–w030`, 14,054 pairs — 3.2× more than `v0.1.0`'s cropped window) fall inside evaluation, revealing frequent `m7` sheet mergers (e.g., `4.2 vx` gap). `curlwind v0.2.0` lifts this much harder window by **+16.0 pts** over raw and **+7.5 pts** over 1D spacing.*
 
-### 2. Blind Topological Defect Detection (No Ground Truth)
+### 2. Blind Defect Detection (No Ground Truth)
 
-| Region | Bad-Edge Rate | 1D Spacing AUROC | Burgers Topology AUROC | `curlwind` AUROC | `\|B\| > 0` Flag Precision |
+| Region | Bad-Edge Rate | 1D Spacing AUROC | Pure Burgers AUROC | `curlwind v0.2.0` AUROC | Combined Flag Precision / Recall |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `PHerc0139 R2 pinch` (`ct+m7`) | 4.98% | 0.4885 | **0.7635** | 0.6966 | **86.62%** (142 flagged) |
-| `PHerc0139 R1 comp.` (`ct+m7`) | 12.13% | 0.6509 | 0.6891 | **0.7138** | **96.30%** (108 flagged) |
-| `PHerc1667 L2` (`ct+lasagna`) | 4.50% | 0.7438 | 0.8708 | **0.8823** | **55.33%** (300 flagged, 57.2% recall) |
+| `PHerc0139 R2 pinch` (`ct+m7`) | 4.21% | 0.4864 | **0.7161** | 0.5898 | 8.15% / 34.08%* |
+| `PHerc0139 R1 comp.` (`ct+m7`) | 32.95% | 0.5474 | 0.5103 | **0.6752** | **69.12%** / 47.42% |
+| `PHerc0139 R1 comp.` (`ct-only`) | 27.50% | 0.5180 | 0.6350 | 0.6328 | 45.47% / 39.00% |
+| `PHerc1667 L2` (`ct+lasagna`) | 4.84% | 0.7648 | 0.8606 | **0.8771** | 29.62% / **58.01%** |
+
+*\*Note: `CT ghost-sheet guard` is deliberately conservative on dense regions — on `R2` it flags extra bright inter-wrap CT ridges (lowering combined flag precision to 8.15% vs pure Burgers `|B|>0`'s 86.6% in `v0.1.0`), trading some coverage (22,380 → 13,790 pairs) to cut `off-by-1+` nearly in half (`0.93%` → `0.51%`). Pass `enable_ct_ghost_guard=False` when maximum recall on clean regions is preferred.*
 
 ![PHerc0139 Quantitative Ablations](docs/figures/fig2_pherc0139_benchmarks.png)
 
@@ -67,86 +80,67 @@ At higher confidence (`τ = 0.92`), `curlwind` reaches **99.42% exact Δw (0.34%
 
 ### 3. End-to-End Downstream Global Winding-Field Fit (`spiral-fitting` Huber Loss, `δ = 0.25`)
 
-Using a smooth cylindrical winding field $W(z, \theta, r)$ fitted by L-BFGS-B on the exact Huber relative-winding pair loss from `villa/spiral-fitting/winding_supervision.py` (plus balanced same-winding tangential strip constraints `L_rel + 1.5 * L_same`), evaluated after subtracting one global scalar offset $W_0$:
-
-| Region | Method | MAE (wraps) ↓ | P95 (wraps) ↓ | \|err\| ≤ 0.25 ↑ | \|err\| ≤ 0.50 ↑ |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **PHerc0139 R2 pinch** | `raw_1d_radial_only` | 0.6562 | 1.6006 | 23.2% | 41.2% |
-| | `raw_1d_plus_raw_same` | 0.2603 | 0.6029 | 54.8% | 88.0% |
-| | `spacing_gate_1d_plus_raw_same` | 0.2569 | 0.6511 | 55.9% | 85.0% |
-| | **`curlwind_full`** | **0.2259** | **0.5205** | **58.2%** | **94.2%** |
-| **PHerc0139 R1 comp.** | `raw_1d_radial_only` | 0.9549 | 2.4808 | 20.9% | 37.4% |
-| | `raw_1d_plus_raw_same` | 0.3324 | 0.7816 | 43.2% | 75.3% |
-| | `spacing_gate_1d_plus_raw_same` | 0.4569 | 1.2053 | 34.9% | 63.8% |
-| | **`curlwind_full`** | **0.2868** | **0.7073** | **51.8%** | **81.9%** |
-| **PHerc1667 L2 (`ct+lasagna`)** | `raw_1d_radial_only` | 1.2864 | 3.0450 | 10.6% | 22.3% |
-| | `raw_1d_plus_raw_same` | **0.1622** | **0.4879** | 77.8% | **95.3%** |
-| | `spacing_gate_1d_plus_raw_same` | 0.2682 | 0.5926 | 48.7% | 89.5% |
-| | **`curlwind_full`** | 0.1660 | 0.5243 | **78.5%** | 94.5% |
+| Region | Method | MAE (wraps) ↓ | \|err\| ≤ 0.25 ↑ | \|err\| ≤ 0.50 ↑ |
+| :--- | :--- | ---: | ---: | ---: |
+| **PHerc0139 R2 pinch** | `raw_1d_radial_only` | 0.8672 | 18.7% | 36.0% |
+| | `raw_1d_plus_raw_same` | 0.3241 | 51.3% | 75.5% |
+| | `spacing_gate_1d_plus_raw_same` | **0.2381** | **62.7%** | **89.0%** |
+| | `curlwind_full` | 0.2535 | 56.6% | 86.9% |
+| **PHerc0139 R1 comp.** | `raw_1d_radial_only` | 0.8565 | 18.4% | 36.2% |
+| | `raw_1d_plus_raw_same` | 0.4492 | 22.4% | 57.2% |
+| | `spacing_gate_1d_plus_raw_same` | 0.4712 | 22.1% | 54.7% |
+| | **`curlwind_full`** | **0.4173** | **25.0%** | **61.7%** |
+| **PHerc1667 L2 (`ct+lasagna`)** | `raw_1d_radial_only` | 1.3026 | 9.7% | 21.9% |
+| | `raw_1d_plus_raw_same` | 0.1593 | 79.4% | **95.0%** |
+| | `spacing_gate_1d_plus_raw_same` | 0.3098 | 41.7% | 85.6% |
+| | **`curlwind_full`** | **0.1549** | **80.8%** | 94.9% |
 
 ![Downstream Global Winding-Field Fit](docs/figures/fig4_downstream_winding_fit.png)
 
 ### 4. Cross-Scroll Generalization (`PHerc0211` & Blind `PHerc0332`)
 
-- **`PHerc0211` (First Letters scroll, 9.362 µm, 3 modalities on the same physical slab)**: zero-curl edge rate = **98.89%** (`ct+m7`, 6,172 crossings), **97.49%** (`ct+lasagna`, 6,482 crossings), **73.17%** (`ct-only`, 5,579 crossings). Blind cross-modality agreement between independent `ct+m7` and `ct+lasagna` certified pairs = **79.99%** (19,584 / 24,483 shared pairs).
-- **`PHerc0332` (2.399 µm L2, unannotated blind scroll, `ct+m7`)**: 2,600 certified rays, 14,700 crossings, **88.50% zero-curl**, **691.1 rays/s** on CPU (1.53 s total), native `winding_inference_crossings` v1 store verified (`num_inward_rays = 0`).
+- **`PHerc0211` (First Letters, 9.362 µm, 3 modalities on the same slab)**: zero-curl edge rate = **98.89%** (`ct+m7`, 5,581 crossings), **97.49%** (`ct+lasagna`, 6,238 crossings), **73.17%** (`ct-only`, 5,579 crossings). Blind cross-modality agreement jumped from `79.99%` (`v0.1.0`) to **`95.69%`** (11,114 / 11,615 shared pairs)!
+- **`PHerc0332` (2.399 µm L2, unannotated blind scroll, `ct+m7`)**: 3,373 certified rays, 12,832 crossings, **88.50% zero-curl**, **536.8 rays/s** on CPU, native `winding_inference_crossings` v1 store verified (`valid: True`, `num_inward_rays: 0`).
 
 ![Cross-Scroll Generalization: PHerc0211 & PHerc0332](docs/figures/fig5_generalization_pherc0211_0332.png)
 
-### Throughput & Native `villa/spiral-fitting` Store Verification
-
-| Benchmark | Slab `(Nz, Nθ, Nr)` | CPU Time | Throughput | Certified Rays | Crossings | `villa` Store Valid |
-| :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| `PHerc0139 R2` (`ct+m7`) | `(16, 107, 421)` | 1.64 s | 1,047 rays/s | 2,999 | 21,006 | `True` (0 inward) |
-| `PHerc0139 R1` (`ct+m7`) | `(16, 88, 421)` | 1.18 s | 1,197 rays/s | 2,226 | 15,023 | `True` (0 inward) |
-| `PHerc1667 L2` (`ct+lasagna`) | `(17, 65, 651)` | 0.84 s | 1,313 rays/s | 1,565 | 9,405 | `True` (0 inward) |
-| `PHerc0332 L2` (`ct+m7`) | `(12, 88, 761)` | 1.53 s | 691 rays/s | 2,600 | 14,700 | `True` (0 inward) |
-
 ---
 
-## Quickstart & `villa/spiral-fitting` Integration
+## Quickstart & CLI
 
 ```bash
 pip install -e ".[dev]"
-pytest -v                       # 9/9 unit + villa contract tests
-python benchmarks/run_real_benchmarks.py
-python benchmarks/make_figures.py
-curlwind verify outputs/stores/pherc1667_lasagna
+pytest -v                       # 12/12 unit + contract tests
+
+# End-to-end streaming extraction from S3 -> verified villa store + VC3D pcls.json
+curlwind extract \
+  --ct PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/2 \
+  --lasagna PHerc1667/representations/predictions/lasagna/20251217075048-lasagna-20260419180421-L2/PHerc1667-20251217075048-lasagna-20260724.lasagna.json \
+  --pyramid-l5 PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/5 \
+  --z0 3984 --z1 4018 --dz 2 --theta0 1.39 --theta1 1.74 --dtheta 0.0055 \
+  --r0 860 --r1 1185 --coord-scale 4.0 --max-rays-per-shard 1000 \
+  --out outputs/my_pherc1667
+
+# Verify any exported winding_inference_crossings v1 store
+curlwind verify outputs/my_pherc1667/crossings_store
 ```
 
-Exported stores conform byte-for-byte to `ScrollPrize/villa/spiral-fitting/winding_supervision.py` (`artifact_type: "winding_inference_crossings"`, `format_version: 1`, `coordinate_order: "zyx"`, SHA-256 per-array checksums, canonical JSON manifest `fingerprint`, outward `ray_orientation == +1.0`), so they drop directly into `fit_spiral.py`:
+Drop directly into `ScrollPrize/villa/spiral-fitting/fit_spiral.py`:
 
 ```json
 {
   "dense_spacing_mode": "winding_model",
-  "winding_inference": "/path/to/outputs/stores/pherc1667_lasagna"
+  "winding_inference": "/path/to/outputs/my_pherc1667/crossings_store"
 }
 ```
-
-VC3D point-collection JSON files (`*_pcls.json`, containing both relative-winding `wind_a` rays and same-winding tracks without `wind_a`) are exported alongside each store.
 
 ---
 
 ## Honest Limitations
 
-- **Wide coordinated dropouts**: If `m7` or `lasagna` misses the same sheet coherently across *every* ray inside the Burgers window (`W_θ=3`, `W_z=2`), the local Burgers curl vanishes (`B=0`) and the missed sheet passes undetected — reflected directly in `PHerc0139 R1`'s remaining `14.78%` off-by-1+ error rate.
-- **Extreme `ct-only` haze**: Without `m7` or `lasagna`, raw CT peak picking degrades sharply; while `curlwind` improves exact Δw (+6.8 pts on R2, +13.4 pts on R1), `ct-only` long-range span accuracy drops when rays split frequently around noisy ridges.
-- **Radial-only vs two-component fitting**: Relative radial pairs alone leave a $f(z, \theta)$ surface-phase nullspace; `curlwind` addresses this by emitting both certified radial rays and zero-curl same-winding chains.
-- **Not yet tested inside full GPU `fit_spiral.py`**: Compatibility is verified byte-for-byte against `winding_supervision.py` (exact manifest/digest/checksum/`ray_orientation` port) and our CPU L-BFGS-B Huber surrogate, not yet end-to-end inside a full `villa` PyTorch/Triton GPU scroll run.
-- **Minor `PHerc1667` fit gap**: In `PHerc1667` downstream fit, `raw_1d_plus_raw_same` slightly edges `curlwind_full` on `MAE` (`0.1622` vs `0.1660`) and `≤0.50` (`95.3%` vs `94.5%`), while `curlwind_full` leads on `≤0.25` (`78.5%` vs `77.8%`) and cuts pairwise `off-by-1+` errors by `7.6×` (`8.09%` → `1.06%`).
-
----
-
-## Repository Layout
-
-- `src/curlwind/io_s3.py` — Pure-Python chunked S3 Zarr v2 reader (uncompressed + Blosc zstd/lz4), `lasagna` v2 decoder, umbilicus & `tifxyz` loaders (no C++ `vc_reader` required).
-- `src/curlwind/polar.py` — Cylindrical slab resampler & isotropic coherence-weighted TLS minor-eigenvector slopes.
-- `src/curlwind/detector.py` — Multi-cue ridge score (`ct+m7`, `ct+lasagna`, `ct-only`), local period estimator, sub-voxel parabolic peak extraction.
-- `src/curlwind/topology.py` — Needleman–Wunsch DP tangential matcher, discrete 1-step/multi-step/3D-corner Burgers field, scale-invariant certification, defect-guided splitting, same-winding track/pair builders.
-- `src/curlwind/export_villa.py` — Native `winding_inference_crossings` v1 exporter, pure-NumPy contract verifier, VC3D point-collection JSON exporter.
-- `src/curlwind/winding_fit.py` — Downstream L-BFGS-B cylindrical winding-field fitter (Huber loss `δ = 0.25`).
-- `benchmarks/` — Reproducible 4-scroll benchmark suite (`run_real_benchmarks.py`, `results.json`) and figure generator (`make_figures.py`).
-- `tests/` — 9 unit & contract tests (synthetic tilted scrolls, wide air-gap invariance, injected dropouts/spurious peaks, `lasagna` decoding, SHA-256 & fingerprint tamper checks).
+- **CT ghost-sheet guard precision vs recall**: On `PHerc0139 R2` (clean region), the CT ghost guard flags bright non-recto debris/lumen ridges as potential dropouts (cutting `R2` combined flag precision vs pure Burgers, and letting `spacing_gate_1d_plus_raw_same` slightly edge `curlwind_full` on `R2` downstream fit: MAE `0.2381` vs `0.2535`). Set `enable_ct_ghost_guard=False` if maximizing clean-region coverage over catastrophic-error protection.
+- **Severe `m7` sheet mergers in `PHerc0139 R1`**: Under the true official umbilicus window (14,054 pairs), `curlwind` improves exact Δw from `45.55%` → `61.51%`, but `32.67%` off-by-1+ errors remain because tight `4–6 vx` mergers fuse two wraps into a single peak with no interior CT trough left to detect.
+- **Local slabs & CPU surrogate fit**: Benchmarks evaluate representative slabs across 4 scrolls (not full 20,000+ slice whole-scroll volumes); `winding_inference_crossings` v1 compatibility is verified byte-for-byte against `winding_supervision.py` and a CPU Huber surrogate, not yet inside a full GPU `fit_spiral.py` PyTorch/Triton run.
 
 ## License
 

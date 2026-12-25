@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 
-from .detector import CrossingVolume
+from .detector import CrossingVolume, _local_radial_zscore
 
 
 @dataclass
@@ -64,6 +65,7 @@ class BurgersField:
     has_burgers_1step: List[List[np.ndarray]]   # bool: any 1-step neighbor has |B| > 0
     has_burgers_multi: List[List[np.ndarray]]   # bool: any multi-step chain has |B| > 0
     has_corner_defect: List[List[np.ndarray]]   # bool: 3D (theta, z) square non-commutative
+    has_ct_ghost: List[List[np.ndarray]]        # bool: peak-referenced CT interior ghost sheet
     max_abs_burgers: List[List[np.ndarray]]     # int16
     closed_frac: List[List[np.ndarray]]         # float32 in [0, 1]
     open_frac: List[List[np.ndarray]]           # float32 in [0, 1]
@@ -286,10 +288,14 @@ def compute_burgers_field(
     min_bridge: Optional[float] = None,
     spacing_sigma: float = 0.38,
     matches: Optional[Tuple] = None,
+    enable_ct_ghost_guard: bool = True,
+    ct_ghost_z_thr: float = 1.05,
+    ct_ghost_ct_frac: float = 0.90,
+    ct_ghost_prim_max: float = 0.25,
 ) -> BurgersField:
-    """Compute 1-step & multi-step Burgers vectors, 3D corner defects, and edge confidences."""
+    """Compute 1-step & multi-step Burgers vectors, 3D corner defects, CT ghost-sheet guard, and edge confidences."""
     slab = cv.slab
-    Nz, Nt, _ = slab.shape
+    Nz, Nt, Nr = slab.shape
     if matches is None:
         mt_fwd, mt_bwd, mz_fwd, mz_bwd = match_adjacent_rays(
             cv, max_match_frac=max_match_frac, min_bridge=min_bridge
@@ -297,9 +303,33 @@ def compute_burgers_field(
     else:
         mt_fwd, mt_bwd, mz_fwd, mz_bwd = matches
 
+    # Precompute peak-referenced CT fields for interior ghost-sheet detection
+    ct_z = None
+    ct_s = None
+    ct_floor = 0.0
+    use_ghost = enable_ct_ghost_guard and cv.modality in ("ct+m7", "ct+lasagna")
+    if use_ghost:
+        ct_z = _local_radial_zscore(slab.ct, window_vx=18.0, dr=slab.dr)
+        ct_s = gaussian_filter1d(slab.ct.astype(np.float32), sigma=1.2, axis=2, mode="nearest")
+        rs0 = float(slab.rs[0])
+        dr_v = float(slab.dr)
+        peak_cts = []
+        for iz_p in range(Nz):
+            for it_p in range(Nt):
+                rp_p = cv.r_cross[iz_p][it_p]
+                if rp_p.size:
+                    idxs = np.clip(np.rint((rp_p - rs0) / dr_v).astype(np.int32), 0, Nr - 1)
+                    peak_cts.append(ct_s[iz_p, it_p, idxs])
+        if peak_cts:
+            sheet_ct_med = float(np.median(np.concatenate(peak_cts)))
+        else:
+            sheet_ct_med = 90.0
+        ct_floor = float(ct_ghost_ct_frac) * max(sheet_ct_med, 25.0)
+
     has_b1 = []
     has_bm = []
     has_corner = []
+    has_ghost_l = []
     max_abs_b = []
     closed_frac_l = []
     open_frac_l = []
@@ -356,8 +386,8 @@ def compute_burgers_field(
     peak_lo = 0.35 if cv.modality == "ct+m7" else 0.56
 
     for iz in range(Nz):
-        hb1_z, hbm_z, hcn_z, mb_z, cf_z, of_z, ms_z, co_z, tp_z, sp_z = (
-            [], [], [], [], [], [], [], [], [], []
+        hb1_z, hbm_z, hcn_z, hgh_z, mb_z, cf_z, of_z, ms_z, co_z, tp_z, sp_z = (
+            [], [], [], [], [], [], [], [], [], [], []
         )
         for it in range(Nt):
             m = cv.r_cross[iz][it].size
@@ -365,6 +395,7 @@ def compute_burgers_field(
             hb1 = np.zeros(ne, dtype=bool)
             hbm = np.zeros(ne, dtype=bool)
             hcn = np.zeros(ne, dtype=bool)
+            hgh = np.zeros(ne, dtype=bool)
             mb = np.zeros(ne, dtype=np.int16)
             cf = np.zeros(ne, dtype=np.float32)
             of = np.zeros(ne, dtype=np.float32)
@@ -504,6 +535,52 @@ def compute_burgers_field(
                 # Combined curlwind calibrated confidence (scale-invariant Burgers-first):
                 # Never chop a 100%-closed zero-curl air gap; apply spacing guard only
                 # when loop closure is incomplete and spacing ratio is extreme.
+                ghost_bad = False
+                if use_ghost and ct_z is not None and ct_s is not None:
+                    r0_g = float(cv.r_cross[iz][it][k])
+                    r1_g = float(cv.r_cross[iz][it][k + 1])
+                    gap_g = r1_g - r0_g
+                    d_rad_g = float(
+                        0.5 * (cv.period_at_peak[iz][it][k] + cv.period_at_peak[iz][it][k + 1])
+                        / max(0.5 * (cv.cos_alpha[iz][it][k] + cv.cos_alpha[iz][it][k + 1]), 0.4)
+                    )
+                    if gap_g >= 1.15 * d_rad_g:
+                        margin_g = max(3.5, 0.25 * gap_g)
+                        rs0 = float(slab.rs[0])
+                        dr_v = float(slab.dr)
+                        i0_g = int(np.ceil((r0_g + margin_g - rs0) / dr_v))
+                        i1_g = int(np.floor((r1_g - margin_g - rs0) / dr_v))
+                        if i1_g > i0_g + 1 and i0_g >= 0 and i1_g < Nr:
+                            seg_z = ct_z[iz, it, i0_g : i1_g + 1]
+                            j_rel = int(np.argmax(seg_z))
+                            z_max = float(seg_z[j_rel])
+                            idx_pk = i0_g + j_rel
+                            raw_pk = float(ct_s[iz, it, idx_pk])
+                            if cv.modality == "ct+m7" and slab.m7 is not None:
+                                prim_val = float(slab.m7[iz, it, idx_pk])
+                            elif cv.modality == "ct+lasagna" and slab.las_cos is not None:
+                                prim_val = float(0.5 + 0.5 * slab.las_cos[iz, it, idx_pk])
+                            else:
+                                prim_val = 1.0
+                            if z_max >= ct_ghost_z_thr and raw_pk >= ct_floor and prim_val <= ct_ghost_prim_max:
+                                nb_ok = False
+                                hw_n = int(round(2.5 / dr_v))
+                                lo_n = max(0, idx_pk - hw_n)
+                                hi_n = min(Nr, idx_pk + hw_n + 1)
+                                for dt_n in (-1, 1):
+                                    if not slab.theta_wraps and not (0 <= it + dt_n < Nt):
+                                        continue
+                                    it_n = (it + dt_n) % Nt
+                                    if (
+                                        float(ct_z[iz, it_n, lo_n:hi_n].max()) >= 0.75 * ct_ghost_z_thr
+                                        and float(ct_s[iz, it_n, lo_n:hi_n].max()) >= 0.90 * ct_floor
+                                    ):
+                                        nb_ok = True
+                                        break
+                                if nb_ok:
+                                    ghost_bad = True
+                hgh[k] = ghost_bad
+
                 if defect_1 or defect_m or corner_bad:
                     conf = 0.05
                 else:
@@ -511,11 +588,14 @@ def compute_burgers_field(
                     conf = topo_score * (0.85 + 0.15 * trough_peak)
                     if cfrac < 0.99 and (rho < 0.45 or rho > 2.4):
                         conf *= 0.60
+                    if ghost_bad:
+                        conf = min(conf, 0.15)
                 co[k] = float(np.clip(conf, 0.0, 1.0))
 
             hb1_z.append(hb1)
             hbm_z.append(hbm)
             hcn_z.append(hcn)
+            hgh_z.append(hgh)
             mb_z.append(mb)
             cf_z.append(cf)
             of_z.append(of)
@@ -527,6 +607,7 @@ def compute_burgers_field(
         has_b1.append(hb1_z)
         has_bm.append(hbm_z)
         has_corner.append(hcn_z)
+        has_ghost_l.append(hgh_z)
         max_abs_b.append(mb_z)
         closed_frac_l.append(cf_z)
         open_frac_l.append(of_z)
@@ -543,6 +624,7 @@ def compute_burgers_field(
         has_burgers_1step=has_b1,
         has_burgers_multi=has_bm,
         has_corner_defect=has_corner,
+        has_ct_ghost=has_ghost_l,
         max_abs_burgers=max_abs_b,
         closed_frac=closed_frac_l,
         open_frac=open_frac_l,
@@ -592,6 +674,7 @@ def certify_and_split_rays(
                 | burgers.has_burgers_multi[iz][it]
                 | burgers.has_corner_defect[iz][it]
             )
+            has_gh = burgers.has_ct_ghost[iz][it]
 
             if mode == "raw_1d_peaks":
                 keep_edge = np.ones(m - 1, dtype=bool)
@@ -603,12 +686,12 @@ def certify_and_split_rays(
                 keep_edge = (~has_def) & (et >= threshold)
                 used_score = et
             elif mode == "drop_whole_ray":
-                if bool(has_def.any()) or bool((ec < threshold).any()):
+                if bool(has_def.any()) or bool(has_gh.any()) or bool((ec < threshold).any()):
                     continue
                 keep_edge = np.ones(m - 1, dtype=bool)
                 used_score = ec
             elif mode == "curlwind":
-                keep_edge = (~has_def) & (ec >= threshold)
+                keep_edge = (~has_def) & (~has_gh) & (ec >= threshold)
                 used_score = ec
             else:
                 raise ValueError(f"Unknown mode: {mode!r}")
@@ -775,6 +858,7 @@ def build_same_winding_pairs(
                 burgers.has_burgers_1step[iz][it][k - 1]
                 or burgers.has_burgers_multi[iz][it][k - 1]
                 or burgers.has_corner_defect[iz][it][k - 1]
+                or burgers.has_ct_ghost[iz][it][k - 1]
             ):
                 return False
             cs.append(float(ec[k - 1]))
@@ -783,6 +867,7 @@ def build_same_winding_pairs(
                 burgers.has_burgers_1step[iz][it][k]
                 or burgers.has_burgers_multi[iz][it][k]
                 or burgers.has_corner_defect[iz][it][k]
+                or burgers.has_ct_ghost[iz][it][k]
             ):
                 return False
             cs.append(float(ec[k]))

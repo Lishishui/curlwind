@@ -5,7 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from curlwind.io_s3 import decode_lasagna_grad_mag, decode_lasagna_unit
+from curlwind.io_s3 import (
+    decode_lasagna_grad_mag,
+    decode_lasagna_unit,
+    transform_umbilicus_points,
+)
 
 
 def test_decode_lasagna_unit_exact() -> None:
@@ -29,3 +33,19 @@ def test_decode_lasagna_grad_mag_pherc1667_scale() -> None:
     assert dens[1] == pytest.approx(0.05)   # period = 20 L2 vx
     assert dens[2] == pytest.approx(0.10)   # period = 10 L2 vx
     assert dens[3] == pytest.approx(0.20)   # period = 5 L2 vx
+
+
+def test_affine_umbilicus_transform() -> None:
+    pts = [
+        {"x": 100.0, "y": 200.0, "z": 1000.0},
+        {"x": 100.0, "y": 200.0, "z": 200.0},
+    ]
+    mat = [
+        [0.25, 0.0, 0.0, 10.0],
+        [0.0, 0.25, 0.0, 20.0],
+        [0.0, 0.0, 0.5, 5.0],
+    ]
+    umb = transform_umbilicus_points(pts, mat)
+    assert umb.zs.tolist() == pytest.approx([105.0, 505.0])
+    assert umb.center_xy(105.0) == pytest.approx((35.0, 70.0))
+    assert umb.center_xy(505.0) == pytest.approx((35.0, 70.0))

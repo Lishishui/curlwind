@@ -149,8 +149,35 @@ def test_clean_wide_air_gap_preserved_by_burgers() -> None:
     cw_rays = certify_and_split_rays(cv, bf, mode="curlwind", threshold=0.75)
     assert len(cw_rays) == nz * nt
     assert min(r.r_crossings.size for r in cw_rays) == 8
+    total_ghost = sum(int(bf.has_ct_ghost[iz][it].sum()) for iz in range(nz) for it in range(nt))
+    assert total_ghost == 0, f"Dark air gap must not trigger CT ghost guard, got {total_ghost}"
     exact, total = _score_rays_exact_dw(cw_rays, gt_radii)
     assert exact == total
+
+
+def test_coordinated_full_slab_m7_dropout_caught_by_ct_ghost_guard() -> None:
+    """When m7 drops wrap 4 across EVERY ray simultaneously (B=0), CT ghost guard catches it."""
+    nz, nt = 8, 36
+    slab, gt_radii = _make_synthetic_scroll(nz=nz, nt=nt, dropout=(0, nz - 1, 0, nt - 1))
+    cv = extract_ray_crossings(slab, modality="ct+m7")
+
+    # Pure Burgers alone cannot see a coordinated full-slab dropout (B=0 everywhere)
+    bf_no_gh = compute_burgers_field(cv, w_theta=3, w_z=2, enable_ct_ghost_guard=False)
+    n_b_def = sum(
+        int((bf_no_gh.has_burgers_1step[iz][it] | bf_no_gh.has_burgers_multi[iz][it]).sum())
+        for iz in range(nz) for it in range(nt)
+    )
+    assert n_b_def == 0
+
+    # With peak-referenced CT ghost guard enabled, the missing bright CT wrap is flagged cleanly
+    bf = compute_burgers_field(cv, w_theta=3, w_z=2, enable_ct_ghost_guard=True)
+    n_gh = sum(int(bf.has_ct_ghost[iz][it].sum()) for iz in range(nz) for it in range(nt))
+    assert n_gh >= nz * (nt - 2), f"Expected CT ghost guard to catch coordinated dropout, got {n_gh}"
+
+    cw_rays = certify_and_split_rays(cv, bf, mode="curlwind", threshold=0.75)
+    exact, total = _score_rays_exact_dw(cw_rays, gt_radii)
+    assert total > 1000
+    assert exact == total, f"Expected 100% exact Δw after CT-ghost split, got {exact}/{total}"
 
 
 def test_dropout_merger_detected_and_split_cleanly() -> None:

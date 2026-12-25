@@ -128,3 +128,24 @@ def test_vc3d_point_collections_export(tmp_path: Path) -> None:
     same_col = doc["collections"]["3"]
     assert same_col["metadata"]["constraint_type"] == "same_winding"
     assert all("wind_a" not in p for p in same_col["points"].values())
+
+
+def test_multi_shard_export_and_verify(tmp_path: Path) -> None:
+    store_dir = tmp_path / "sharded_store"
+    manifest = export_winding_inference_crossings(
+        _sample_rays(), store_dir, max_rays_per_shard=1
+    )
+    assert len(manifest["shards"]) == 2
+    assert [s["name"] for s in manifest["shards"]] == ["shard_0000", "shard_0001"]
+    assert manifest["num_rays"] == 2
+    assert manifest["num_crossings"] == 7
+
+    report = verify_winding_inference_store(store_dir)
+    assert report["valid"] is True
+    assert report["num_rays"] == 2
+    assert report["num_crossings"] == 7
+
+    store = VerifiedCrossingStore(store_dir, verify=True)
+    pts, tgt = store.sample_relative(24, min_delta=2, max_delta=2, seed=3)
+    assert pts.shape == (24, 2, 3)
+    assert np.all(tgt == 2.0)

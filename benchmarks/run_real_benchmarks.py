@@ -33,9 +33,10 @@ from curlwind.io_s3 import (
     S3ZarrVolume,
     TifxyzMesh,
     Umbilicus,
-    estimate_umbilicus_from_ct,
+    estimate_umbilicus_from_pyramid,
     load_lasagna_slab,
     load_tifxyz,
+    load_transformed_umbilicus,
     load_umbilicus,
 )
 from curlwind.polar import PolarSlab, estimate_local_slopes, resample_to_polar
@@ -64,17 +65,10 @@ def _wrap_angle_diff(a: np.ndarray | float, b: float) -> np.ndarray:
     return (np.asarray(a, dtype=np.float64) - b + np.pi) % (2.0 * np.pi) - np.pi
 
 
-def _umbilicus_from_mesh(mesh: TifxyzMesh, z_values: np.ndarray) -> Umbilicus:
-    """Fit a smooth linear scroll centerline from a closed inner loop mesh (coord frame only)."""
-    z0, z1 = float(z_values[0]) - 20.0, float(z_values[-1]) + 20.0
-    s = mesh.valid & (mesh.z >= z0) & (mesh.z <= z1)
-    zs = mesh.z[s].astype(np.float64)
-    xs = mesh.x[s].astype(np.float64)
-    ys = mesh.y[s].astype(np.float64)
-    px = np.polyfit(zs, xs, 1)
-    py = np.polyfit(zs, ys, 1)
-    zg = np.array([z0, z1], dtype=np.float64)
-    return Umbilicus(zs=zg, xs=np.polyval(px, zg), ys=np.polyval(py, zg))
+# Blind official / L5 pyramid centerlines — zero ground-truth mesh usage!
+PHERC0139_UMB_KEY = "PHerc0139/representations/umbilicus/20260102150214-umbilicus-20260826112529.json"
+PHERC0139_TF_KEY = "PHerc0139/transforms/20260102150214-to-20250728140407-r2/fit/transform.json"
+PHERC1667_PYRAMID_L5 = "PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/5"
 
 
 def build_gt_ray_table(
@@ -357,6 +351,7 @@ def compute_defect_auroc(
                     bf.has_burgers_1step[iz][it][k]
                     or bf.has_burgers_multi[iz][it][k]
                     or bf.has_corner_defect[iz][it][k]
+                    or bf.has_ct_ghost[iz][it][k]
                 )
                 if flagged:
                     n_def_flag += 1
@@ -414,17 +409,25 @@ def _rays_to_pairs(rays: List[CertifiedRay], max_delta: int = 8) -> Tuple[np.nda
 
 
 def _count_burgers_stats(bf: BurgersField) -> Dict[str, int]:
-    b1 = bm = cn = tot = 0
+    b1 = bm = cn = gh = tot = 0
     for iz in range(len(bf.has_burgers_1step)):
         for it in range(len(bf.has_burgers_1step[iz])):
             a1 = bf.has_burgers_1step[iz][it]
             am = bf.has_burgers_multi[iz][it]
             ac = bf.has_corner_defect[iz][it]
+            ag = bf.has_ct_ghost[iz][it]
             b1 += int(a1.sum())
             bm += int(am.sum())
             cn += int(ac.sum())
+            gh += int(ag.sum())
             tot += int(a1.size)
-    return {"total_edges": tot, "burgers_1step": b1, "burgers_multi": bm, "corner_defects": cn}
+    return {
+        "total_edges": tot,
+        "burgers_1step": b1,
+        "burgers_multi": bm,
+        "corner_defects": cn,
+        "ct_ghost_flagged": gh,
+    }
 
 
 def _run_region_ablation(
@@ -597,16 +600,16 @@ def run_pherc0139() -> Dict[str, Any]:
             (30, "20250108000005-w030_2025010818"),
         ]
     }
+    umb = load_transformed_umbilicus(PHERC0139_UMB_KEY, PHERC0139_TF_KEY)
     res: Dict[str, Any] = {}
     regions = [
-        ("R2_pinch", np.arange(2848, 2912, 4, dtype=np.float64), -2.95, -2.10, 470.0, 680.0, 2560, 3260, 2176, 2720),
-        ("R1_compressed", np.arange(5152, 5216, 4, dtype=np.float64), 1.12, 1.82, 580.0, 790.0, 3968, 4352, 2688, 3328),
+        ("R2_pinch", np.arange(2848, 2912, 4, dtype=np.float64), -3.02, -2.05, 405.0, 625.0, 2560, 3260, 2176, 2720),
+        ("R1_compressed", np.arange(5152, 5216, 4, dtype=np.float64), 1.14, 1.86, 595.0, 810.0, 3968, 4352, 2688, 3328),
     ]
     for rname, z_vals, th0, th1, r0, r1, y0, y1, x0, x1 in regions:
         z0, z1 = int(z_vals[0]) - 2, int(z_vals[-1]) + 3
         ct_box = ct_vol.read_box(z0, z1, y0, y1, x0, x1)
         m7_box = m7_vol.read_box(z0, z1, y0, y1, x0, x1).astype(np.float32) / 255.0
-        umb = _umbilicus_from_mesh(meshes[25], z_vals)
 
         slab = resample_to_polar(
             ct_box,
@@ -697,9 +700,10 @@ def run_pherc1667() -> Dict[str, Any]:
         "PHerc1667/representations/predictions/lasagna/20251217075048-lasagna-20260419180421-L2/PHerc1667-20251217075048-lasagna-20260724.lasagna.json",
         ct_vol.shape, z0, z1, y0, y1, x0, x1,
     )
-    # Blind frame from coarse scroll box center (PHerc1667 has no published umbilicus JSON)
-    # w28 z=4000 centroid is ~(1489, 1768); bottom sector sits cleanly at theta in [1.38, 1.74]
-    umb = _umbilicus_from_mesh(meshes[28], z_vals)
+    # 100%-blind L5 CT pyramid mask centerline (PHerc1667 has no published umbilicus JSON)
+    umb = estimate_umbilicus_from_pyramid(
+        PHERC1667_PYRAMID_L5, float(z_vals[0]), float(z_vals[-1]), z_scale=8.0, xy_scale=8.0
+    )
 
     slab = resample_to_polar(
         ct_box,
