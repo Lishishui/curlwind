@@ -31,7 +31,7 @@
     "las_gm_median_valid": 0.05807790905237198,
     "rss_after_load_mb": -1.0
   },
-  "peak_rss_mb": -1.0,
+  "peak_rss_mb": 134.78125,
   "spiral_outward_sense_phercparis4": {
     "ct+lasagna": {
       "sense": "UNKNOWN",
@@ -32541,6 +32541,311 @@
           "median_scale_ratio": 1.2581471063467415
         }
       }
+    }
+  },
+  "version": "0.5.1",
+  "fair_comparison": {
+    "n_total_gt_pairs": 2281,
+    "roi_ray_counts": {
+      "official_7gpu": 36720,
+      "curlwind_ct_lasagna": 186349,
+      "curlwind_ct_m7": 189626
+    },
+    "shared_intersection": {
+      "ct+lasagna": {
+        "n_shared": 93,
+        "official_7gpu": {
+          "n": 93,
+          "exact_acc": 0.946236559139785,
+          "pm1_acc": 1.0,
+          "mae": 0.18224942926922616,
+          "p95_abs_err": 0.5023431466281403,
+          "median_scale_ratio": 0.9693954719330402
+        },
+        "curlwind_ct+lasagna": {
+          "n": 93,
+          "exact_acc": 0.8817204301075269,
+          "pm1_acc": 1.0,
+          "mae": 0.2322944306125378,
+          "p95_abs_err": 0.8543494142754219,
+          "median_scale_ratio": 0.9805076610766754
+        }
+      },
+      "ct+m7": {
+        "n_shared": 73,
+        "official_7gpu": {
+          "n": 73,
+          "exact_acc": 0.9452054794520548,
+          "pm1_acc": 1.0,
+          "mae": 0.17618112763052113,
+          "p95_abs_err": 0.5191603713153418,
+          "median_scale_ratio": 0.960355948057904
+        },
+        "curlwind_ct+m7": {
+          "n": 73,
+          "exact_acc": 0.9178082191780822,
+          "pm1_acc": 1.0,
+          "mae": 0.17026433210570116,
+          "p95_abs_err": 0.8254074562609472,
+          "median_scale_ratio": 0.9794379240959574
+        }
+      }
+    },
+    "density_matched_equal_rays": {
+      "ct+lasagna": {
+        "target_rays": 36720,
+        "seeds": [
+          {
+            "seed": 0,
+            "n_rays": 36720,
+            "n_covered": 260,
+            "coverage": 0.11398509425690487,
+            "exact_acc": 0.8038461538461539,
+            "pm1_acc": 1.0,
+            "mae": 0.28011721559871133,
+            "median_scale_ratio": 0.9777814288016877
+          },
+          {
+            "seed": 1,
+            "n_rays": 36720,
+            "n_covered": 309,
+            "coverage": 0.13546690048224463,
+            "exact_acc": 0.8025889967637541,
+            "pm1_acc": 1.0,
+            "mae": 0.29090687300562545,
+            "median_scale_ratio": 0.9755173428301855
+          },
+          {
+            "seed": 2,
+            "n_rays": 36720,
+            "n_covered": 323,
+            "coverage": 0.14160455940377029,
+            "exact_acc": 0.8452012383900929,
+            "pm1_acc": 1.0,
+            "mae": 0.26332641656910843,
+            "median_scale_ratio": 0.9937133888815344
+          }
+        ],
+        "coverage_mean": 0.1303521847143066,
+        "coverage_std": 0.011841423106756042,
+        "exact_acc_mean": 0.8172121296666669,
+        "exact_acc_std": 0.01979794208718464,
+        "mae_mean": 0.2781168350578151,
+        "mae_std": 0.011348172717606731,
+        "scale_ratio_mean": 0.9823373868378026
+      },
+      "ct+m7": {
+        "target_rays": 36720,
+        "seeds": [
+          {
+            "seed": 0,
+            "n_rays": 36720,
+            "n_covered": 125,
+            "coverage": 0.05480052608505041,
+            "exact_acc": 0.84,
+            "pm1_acc": 1.0,
+            "mae": 0.25067218220210613,
+            "median_scale_ratio": 0.9966221160356232
+          },
+          {
+            "seed": 1,
+            "n_rays": 36720,
+            "n_covered": 166,
+            "coverage": 0.07277509864094696,
+            "exact_acc": 0.9518072289156626,
+            "pm1_acc": 1.0,
+            "mae": 0.153003662576115,
+            "median_scale_ratio": 0.9801906736409229
+          },
+          {
+            "seed": 2,
+            "n_rays": 36720,
+            "n_covered": 173,
+            "coverage": 0.07584392810170977,
+            "exact_acc": 0.8728323699421965,
+            "pm1_acc": 1.0,
+            "mae": 0.2266925217134465,
+            "median_scale_ratio": 0.9823068871120433
+          }
+        ],
+        "coverage_mean": 0.06780651760923571,
+        "coverage_std": 0.009281569199591068,
+        "exact_acc_mean": 0.8882131996192864,
+        "exact_acc_std": 0.04692292652578683,
+        "mae_mean": 0.2101227888305559,
+        "mae_std": 0.041558809473972454,
+        "scale_ratio_mean": 0.9863732255961964
+      }
+    },
+    "complementarity": {
+      "ct+lasagna": {
+        "official_only_n": 8,
+        "official_only_pct": 0.35072336694432266,
+        "curlwind_only_n": 505,
+        "curlwind_only_pct": 22.139412538360368,
+        "both_n": 93,
+        "both_pct": 4.077159140727751,
+        "union_n": 606,
+        "union_pct": 26.56729504603244
+      },
+      "ct+m7": {
+        "official_only_n": 28,
+        "official_only_pct": 1.2275317843051292,
+        "curlwind_only_n": 283,
+        "curlwind_only_pct": 12.406839105655413,
+        "both_n": 73,
+        "both_pct": 3.2003507233669444,
+        "union_n": 384,
+        "union_pct": 16.83472161332749
+      }
+    },
+    "grad_mag_decoding_audit": {
+      "villa_config_dense_grad_mag_factor": 0.25,
+      "villa_config_dense_grad_mag_encode_scale": 1000.0,
+      "phercparis4_manifest_grad_mag_factor": 0.25,
+      "phercparis4_manifest_encode_scale": 1000.0,
+      "phercparis4_base_shape_l0": [
+        75784,
+        32693,
+        32693
+      ],
+      "phercparis4_fit_shape_l2": [
+        18946,
+        8174,
+        8174
+      ],
+      "phercparis4_lasagna_shape_l4": [
+        4737,
+        2044,
+        2044
+      ],
+      "lasagna_scale_relative_to_l2": 4.0,
+      "density_decode_per_l2_voxel": 0.001,
+      "note": "Matches villa/spiral-fitting/losses.py L1132 verbatim: density_decode = (0.25 / 1000.0) * 4.0 = 0.001 windings/L2-vx. Therefore PHercParis4 lasagna grad_mag's 1.251 scale ratio (11.0% exact int, MAE 3.965) is intrinsic to the grad_mag field, not a unit-decoding bug."
+    }
+  },
+  "spiral_outward_sense_phercparis4_v051": {
+    "ct+lasagna": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": 4.061808611598829,
+      "dr_per_winding_se": 1.785873965855669,
+      "z_score": 2.274409442803366,
+      "ring_agreement": 0.5143045774647887,
+      "n_rings": 4544,
+      "n_samples": 32197171,
+      "theta_span_rad": 6.265732014659642,
+      "max_harmonic": 2,
+      "reject_reason": "low_ring_agreement (0.514 < 0.70)"
+    },
+    "ct+m7": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": 4.600784144724428,
+      "dr_per_winding_se": 1.630286915154505,
+      "z_score": 2.822070214731745,
+      "ring_agreement": 0.5129841549295775,
+      "n_rings": 4544,
+      "n_samples": 32244529,
+      "theta_span_rad": 6.265732014659642,
+      "max_harmonic": 2,
+      "reject_reason": "low_ring_agreement (0.513 < 0.70)"
+    },
+    "ct_only": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": 4.877464514137087,
+      "dr_per_winding_se": 1.5816709103765627,
+      "z_score": 3.0837416823806065,
+      "ring_agreement": 0.519806338028169,
+      "n_rings": 4544,
+      "n_samples": 32265218,
+      "theta_span_rad": 6.265732014659642,
+      "max_harmonic": 2,
+      "reject_reason": "low_ring_agreement (0.520 < 0.70)"
+    }
+  },
+  "spiral_outward_sense_5scrolls_v051": {
+    "PHercParis4": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": 4.061808611598829,
+      "dr_per_winding_se": 1.785873965855669,
+      "z_score": 2.274409442803366,
+      "ring_agreement": 0.5143045774647887,
+      "n_rings": 4544,
+      "n_samples": 32197171,
+      "theta_span_rad": 6.265732014659642,
+      "max_harmonic": 2,
+      "reject_reason": "low_ring_agreement (0.514 < 0.70)"
+    },
+    "PHerc0139_R2": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": 0.07011477430275734,
+      "dr_per_winding_se": 1.4876839444407826,
+      "z_score": 0.04713015460357969,
+      "ring_agreement": 0.50625,
+      "n_rings": 160,
+      "n_z_blocks": 3,
+      "n_samples": 532382,
+      "theta_span_rad": 6.248278722139699,
+      "max_harmonic": 2,
+      "expected_dr_range": [
+        11.7,
+        117.0
+      ],
+      "d_ref_vx": 39.0,
+      "reject_reason": "low_ring_agreement (0.506 < 0.70)"
+    },
+    "PHerc0211": {
+      "sense": "CW",
+      "dr_per_winding_signed": 29.023574759330216,
+      "dr_per_winding_se": 1.5044196342553615,
+      "z_score": 19.292206840743564,
+      "ring_agreement": 0.93125,
+      "n_rings": 160,
+      "n_z_blocks": 4,
+      "n_samples": 541679,
+      "theta_span_rad": 6.248278722139699,
+      "max_harmonic": 2,
+      "expected_dr_range": [
+        4.8,
+        48.0
+      ],
+      "d_ref_vx": 16.0,
+      "reject_reason": null
+    },
+    "PHerc1667": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": -451.8929582564608,
+      "dr_per_winding_se": 16.439228222209003,
+      "z_score": 27.48869668017409,
+      "ring_agreement": 1.0,
+      "n_rings": 160,
+      "n_z_blocks": 3,
+      "n_samples": 528083,
+      "theta_span_rad": 6.213372137099813,
+      "max_harmonic": 2,
+      "expected_dr_range": [
+        3.0,
+        120.0
+      ],
+      "d_ref_vx": null,
+      "reject_reason": "dr_out_of_physical_range (|-451.89| not in [3.0, 120.0])"
+    },
+    "PHerc0332": {
+      "sense": "UNKNOWN",
+      "dr_per_winding_signed": -3.3240440255126615,
+      "dr_per_winding_se": 5.3235198711569165,
+      "z_score": 0.6244071790776042,
+      "ring_agreement": 0.56875,
+      "n_rings": 160,
+      "n_z_blocks": 3,
+      "n_samples": 541308,
+      "theta_span_rad": 6.248278722139699,
+      "max_harmonic": 2,
+      "expected_dr_range": [
+        4.2,
+        42.0
+      ],
+      "d_ref_vx": 14.0,
+      "reject_reason": "low_ring_agreement (0.569 < 0.70)"
     }
   }
 }

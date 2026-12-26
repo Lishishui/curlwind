@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -273,6 +274,11 @@ class SpiralSenseEstimate:
     coordinates (+x right, +y down, theta = atan2(y - cy, x - cx)):
       - ``dr / dtheta > 0`` -> ``"CW"``  (r increases as theta increases clockwise)
       - ``dr / dtheta < 0`` -> ``"ACW"`` (_acw_flip_scale = [1, 1, -1] reverses theta)
+
+    Statistical uncertainty is estimated via axial z-block bootstrap (preventing
+    correlated-ring ``sqrt(N_rings)`` z-score inflation), and calls require both
+    directional agreement (``min_ring_agreement >= 0.70``) and a physically
+    plausible pitch magnitude (``[0.3 * d_ref, 3.0 * d_ref]``).
     """
 
     sense: str
@@ -281,9 +287,13 @@ class SpiralSenseEstimate:
     z_score: float
     ring_agreement: float
     n_rings: int
+    n_z_blocks: int
     n_samples: int
     theta_span_rad: float
     max_harmonic: int
+    expected_dr_range: Tuple[float, float] = (3.0, 120.0)
+    d_ref_vx: Optional[float] = None
+    reject_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -293,9 +303,13 @@ class SpiralSenseEstimate:
             "z_score": float(self.z_score),
             "ring_agreement": float(self.ring_agreement),
             "n_rings": int(self.n_rings),
+            "n_z_blocks": int(self.n_z_blocks),
             "n_samples": int(self.n_samples),
             "theta_span_rad": float(self.theta_span_rad),
             "max_harmonic": int(self.max_harmonic),
+            "expected_dr_range": [float(self.expected_dr_range[0]), float(self.expected_dr_range[1])],
+            "d_ref_vx": (None if self.d_ref_vx is None else float(self.d_ref_vx)),
+            "reject_reason": self.reject_reason,
         }
 
 
@@ -310,6 +324,38 @@ def _circular_span(thetas: np.ndarray) -> float:
     return float(max(0.0, 2.0 * np.pi - max_gap))
 
 
+def _estimate_radial_spacing_ref(slab: PolarSlab) -> Optional[float]:
+    """Estimate reference inter-sheet radial spacing (vx) via interior autocorrelation peak."""
+    field = slab.m7 if slab.m7 is not None else (slab.las_cos if slab.las_cos is not None else slab.ct)
+    if field is None or field.shape[2] < 24:
+        return None
+    sig = field.astype(np.float64, copy=False)
+    # Sample evenly if slab is large to keep this check < 20 ms
+    z_step = max(1, sig.shape[0] // 8)
+    t_step = max(1, sig.shape[1] // 48)
+    sub = sig[::z_step, ::t_step, :]
+    sub = sub - sub.mean(axis=-1, keepdims=True)
+    nr = sub.shape[-1]
+    min_lag = max(2, int(math.ceil(4.0 / max(slab.dr, 1e-6))))
+    max_lag = min(nr // 2 - 1, int(math.floor(60.0 / max(slab.dr, 1e-6))))
+    if max_lag <= min_lag + 2:
+        return None
+    n_fft = 1 << int(np.ceil(np.log2(2 * nr)))
+    spec = np.fft.rfft(sub, n=n_fft, axis=-1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=-1)[..., : max_lag + 1].mean(axis=(0, 1))
+    denom = max(float(ac[0]), 1e-12)
+    ac = ac / denom
+    peaks = [
+        lag for lag in range(min_lag, max_lag)
+        if ac[lag] > ac[lag - 1] and ac[lag] >= ac[lag + 1] and ac[lag] > 0.02
+    ]
+    if not peaks:
+        return None
+    max_val = max(float(ac[lag]) for lag in peaks)
+    prom = [lag for lag in peaks if float(ac[lag]) >= 0.7 * max_val]
+    return float(prom[0] * slab.dr)
+
+
 def estimate_spiral_outward_sense(
     slab: PolarSlab,
     *,
@@ -320,8 +366,13 @@ def estimate_spiral_outward_sense(
     min_ring_samples: Optional[int] = None,
     max_cond: float = 1e4,
     min_rings: int = 3,
+    min_z_blocks: int = 3,
+    z_block_width_vx: float = 16.0,
+    n_bootstrap: int = 200,
     min_z_score: float = 3.0,
     min_abs_dr: float = 3.0,
+    min_ring_agreement: float = 0.70,
+    expected_dr_range: Optional[Tuple[float, float]] = None,
 ) -> SpiralSenseEstimate:
     """Blindly estimate ``spiral_outward_sense`` via harmonic-debiased WLS per ring.
 
@@ -333,10 +384,25 @@ def estimate_spiral_outward_sense(
     ``signed_dr_per_winding / (2*pi)`` and is debiased against off-center
     umbilicus displacement (``m=1``) and elliptical crushing (``m=2``) even when
     azimuthal sectors are missing due to tears or cropping.
+
+    Guardrails against overconfident false positives (v0.5.1):
+      - Axial z-block bootstrap SE replaces naive ``MAD / sqrt(N_rings)``.
+      - Requires ``ring_agreement >= min_ring_agreement`` (default ``0.70``).
+      - Requires ``|dr_per_winding_signed|`` inside ``[0.3*d_ref, 3.0*d_ref]``
+        (or explicit ``expected_dr_range``; falls back to ``[min_abs_dr, 120.0]``).
     """
     if slab.slope_theta_rad is None or slab.coherence_theta is None:
         estimate_local_slopes(slab)
     assert slab.slope_theta_rad is not None and slab.coherence_theta is not None
+
+    d_ref = _estimate_radial_spacing_ref(slab)
+    if expected_dr_range is not None:
+        dr_lo, dr_hi = float(expected_dr_range[0]), float(expected_dr_range[1])
+    elif d_ref is not None and d_ref > 0.0:
+        dr_lo = max(float(min_abs_dr), 0.3 * d_ref)
+        dr_hi = min(150.0, max(dr_lo + 1.0, 3.0 * d_ref))
+    else:
+        dr_lo, dr_hi = float(min_abs_dr), 120.0
 
     nz, nt, nr = slab.shape
     thetas = slab.thetas.astype(np.float64)
@@ -365,6 +431,7 @@ def estimate_spiral_outward_sense(
     X_theta = np.stack(basis, axis=1)
 
     c0_rings: List[float] = []
+    z_rings: List[int] = []
     spans: List[float] = []
     total_samples = 0
 
@@ -409,6 +476,7 @@ def estimate_spiral_outward_sense(
             if not np.isfinite(c0):
                 continue
             c0_rings.append(c0)
+            z_rings.append(zi)
             spans.append(span)
             total_samples += n_val
 
@@ -421,29 +489,70 @@ def estimate_spiral_outward_sense(
             z_score=0.0,
             ring_agreement=0.0,
             n_rings=0,
+            n_z_blocks=0,
             n_samples=0,
             theta_span_rad=0.0,
             max_harmonic=m_max,
+            expected_dr_range=(dr_lo, dr_hi),
+            d_ref_vx=d_ref,
+            reject_reason="no_valid_rings",
         )
 
     c0_arr = np.asarray(c0_rings, dtype=np.float64)
     dr_arr = (2.0 * np.pi) * c0_arr
+    z_arr = np.asarray(z_rings, dtype=np.int64)
     dr_med = float(np.median(dr_arr))
-    mad = float(np.median(np.abs(dr_arr - dr_med)))
-    se = float(1.4826 * mad / np.sqrt(n_rings))
-    z_score = float(abs(dr_med) / max(se, 1e-6))
     sgn = 1.0 if dr_med > 0 else (-1.0 if dr_med < 0 else 0.0)
     agreement = float(np.mean(np.sign(dr_arr) == sgn)) if sgn != 0.0 else 0.0
     med_span = float(np.median(spans))
 
-    if (
-        n_rings >= int(min_rings)
-        and z_score >= float(min_z_score)
-        and abs(dr_med) >= float(min_abs_dr)
-    ):
-        sense = "CW" if dr_med > 0.0 else "ACW"
+    # Group rings into axial z-blocks to prevent correlated-ring SE collapse.
+    block_sz = max(1, int(round(float(z_block_width_vx) / max(slab.dz, 1e-6))))
+    block_ids = z_arr // block_sz
+    uniq_blocks = np.unique(block_ids)
+    # If slab is thin (e.g., unit tests with 4 slices, dz=2), treat each z-slice as its own block
+    if uniq_blocks.size < min_z_blocks:
+        uniq_z = np.unique(z_arr)
+        if uniq_z.size >= min_z_blocks:
+            block_ids = z_arr
+            uniq_blocks = uniq_z
+    n_blocks = int(uniq_blocks.size)
+
+    block_meds = np.array(
+        [float(np.median(dr_arr[block_ids == b])) for b in uniq_blocks],
+        dtype=np.float64,
+    )
+    if n_blocks >= 2:
+        rng = np.random.default_rng(0)
+        b_samples = np.empty(max(16, int(n_bootstrap)), dtype=np.float64)
+        for i in range(b_samples.size):
+            pick = rng.integers(0, n_blocks, size=n_blocks)
+            b_samples[i] = float(np.median(block_meds[pick]))
+        se_boot = float(np.std(b_samples, ddof=1))
+        mad_b = float(np.median(np.abs(block_meds - np.median(block_meds))))
+        se_mad = float(1.4826 * mad_b / np.sqrt(n_blocks))
+        se = max(se_boot, se_mad)
     else:
-        sense = "UNKNOWN"
+        mad = float(np.median(np.abs(dr_arr - dr_med)))
+        se = float(1.4826 * mad)
+
+    z_score = float(abs(dr_med) / max(se, 1e-6))
+
+    reject_reason: Optional[str] = None
+    if n_rings < int(min_rings):
+        reject_reason = f"insufficient_rings ({n_rings} < {min_rings})"
+    elif n_blocks < int(min_z_blocks):
+        reject_reason = f"insufficient_z_blocks ({n_blocks} < {min_z_blocks})"
+    elif agreement < float(min_ring_agreement):
+        reject_reason = f"low_ring_agreement ({agreement:.3f} < {min_ring_agreement:.2f})"
+    elif abs(dr_med) < dr_lo or abs(dr_med) > dr_hi:
+        reject_reason = (
+            f"dr_out_of_physical_range (|{dr_med:.2f}| not in [{dr_lo:.1f}, {dr_hi:.1f}])"
+        )
+    elif z_score < float(min_z_score):
+        reject_reason = f"low_z_score ({z_score:.2f} < {min_z_score:.2f})"
+
+    sense = ("CW" if dr_med > 0.0 else "ACW") if reject_reason is None else "UNKNOWN"
 
     return SpiralSenseEstimate(
         sense=sense,
@@ -452,7 +561,11 @@ def estimate_spiral_outward_sense(
         z_score=z_score,
         ring_agreement=agreement,
         n_rings=n_rings,
+        n_z_blocks=n_blocks,
         n_samples=total_samples,
         theta_span_rad=med_span,
         max_harmonic=m_max,
+        expected_dr_range=(dr_lo, dr_hi),
+        d_ref_vx=d_ref,
+        reject_reason=reject_reason,
     )

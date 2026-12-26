@@ -134,6 +134,68 @@ def test_spiral_sense_unknown_on_noise_and_narrow_sector():
     assert estimate_spiral_outward_sense(slab_narrow, min_theta_span_rad=math.pi).sense == "UNKNOWN"
 
 
+def test_spiral_sense_rejects_coinflip_correlated_rings():
+    """Regression: 1,000+ correlated rings with ~52% positive sign must return UNKNOWN."""
+    from curlwind.polar import PolarSlab
+
+    rng = np.random.default_rng(7)
+    nz, nt, nr = 64, 180, 120
+    thetas = np.linspace(-math.pi, math.pi, nt, endpoint=False)
+    rs = np.linspace(150.0, 388.0, nr)
+    # Alternate slightly biased positive/negative slopes across z-slices (mimics crushed Scroll 1)
+    # so overall agreement is ~52% while naive sqrt(N_rings) z-score would be > 3.
+    sign_z = np.where(rng.random(nz) < 0.52, 1.0, -1.0).astype(np.float32)
+    slopes = (sign_z[:, None, None] * (5.0 / (2.0 * math.pi)) * np.ones((1, nt, nr), dtype=np.float32))
+    slab = PolarSlab(
+        ct=np.zeros((nz, nt, nr), dtype=np.float32),
+        zs=np.arange(nz, dtype=np.float64) * 4.0,
+        thetas=thetas,
+        rs=rs,
+        cx=np.zeros(nz),
+        cy=np.zeros(nz),
+        dz=4.0,
+        dtheta=2.0 * math.pi / nt,
+        dr=2.0,
+        theta_wraps=True,
+        slope_theta_rad=slopes,
+        coherence_theta=np.full((nz, nt, nr), 0.9, dtype=np.float32),
+    )
+    est = estimate_spiral_outward_sense(slab)
+    assert est.sense == "UNKNOWN"
+    assert est.reject_reason is not None and "agreement" in est.reject_reason
+
+
+def test_spiral_sense_rejects_unphysical_huge_dr_pherc1667_regression():
+    """Regression: unphysical dr=-451.9 vx (PHerc1667 off-center artifact) must return UNKNOWN."""
+    from curlwind.polar import PolarSlab
+
+    nz, nt, nr = 12, 180, 200
+    thetas = np.linspace(-math.pi, math.pi, nt, endpoint=False)
+    rs = np.linspace(350.0, 549.0, nr)
+    # Periodic radial sheets with spacing d_ref=18 vx
+    ct = (0.5 + 0.5 * np.cos(2.0 * math.pi * rs[None, None, :] / 18.0)).astype(np.float32)
+    ct = np.broadcast_to(ct, (nz, nt, nr)).copy()
+    # Constant unphysical slope corresponding to dr_per_winding = -451.9 vx
+    bad_slope = np.full((nz, nt, nr), -451.9 / (2.0 * math.pi), dtype=np.float32)
+    slab = PolarSlab(
+        ct=ct,
+        zs=np.arange(nz, dtype=np.float64) * 4.0,
+        thetas=thetas,
+        rs=rs,
+        cx=np.zeros(nz),
+        cy=np.zeros(nz),
+        dz=4.0,
+        dtheta=2.0 * math.pi / nt,
+        dr=1.0,
+        theta_wraps=True,
+        slope_theta_rad=bad_slope,
+        coherence_theta=np.full((nz, nt, nr), 0.95, dtype=np.float32),
+    )
+    est = estimate_spiral_outward_sense(slab)
+    assert est.sense == "UNKNOWN"
+    assert est.reject_reason is not None and "physical_range" in est.reject_reason
+
+
 def test_export_includes_spiral_outward_sense_metadata(tmp_path: Path):
     ray = CertifiedRay(
         iz=0, it=0, z=10.0, y0=50.0, x0=50.0, theta=0.0,

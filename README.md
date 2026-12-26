@@ -6,43 +6,56 @@
 
 ---
 
-## What's New in v0.5.0 (Scroll 1 Head-to-Head vs 7-GPU Neural & Official `villa` RK4 Fit)
+## What's New in v0.5.1 (Confound-Controlled Comparisons, Hardened `CW`/`ACW`, 3-Seed `LazyMomentAdamW` RK4)
 
-`v0.5.0` adds a **5th real scroll benchmark (`PHercParis4` / Scroll 1)** comparing zero-training CPU `curlwind` directly against **Vesuvius Challenge's own 7-GPU neural `winding_inference/` store (`77.8 GPU-hr` + `4,610`-patch seed)**, runs inside the **unmodified official `ScrollPrize/villa` (`54e1f07`) diffeomorphic RK4 `SpiralAndTransform`** on RTX 4060 CUDA (`FIT_SPIRAL_TRITON=0`), adds blind harmonic-debiased **`spiral_outward_sense` (`CW`/`ACW`)** estimation, and adds a **direct-to-polar coarse `lasagna` sampler** (`sample_lasagna_to_polar`, ~`90×` less RAM than dense Cartesian upsampling).
+`v0.5.1` replaces `v0.5.0`'s initial single-seed/unmatched-density headline comparisons with **fair, confound-controlled, reproducible evaluations** and hardens blind `spiral_outward_sense` against correlated-ring and off-center false positives:
 
-### 1. `PHercParis4` (Scroll 1, `z=[15308, 15564)`, `r=[150, 1550]`): Head-to-Head vs Official 7-GPU Neural Store
+- **One-command reproducibility**: added [`scripts/fetch_villa_official.py`](scripts/fetch_villa_official.py) fetching the pinned unmodified `ScrollPrize/villa` commit (`54e1f07`) pure-PyTorch modules (including `lazy_moment_adamw.py`) with SHA-256 verification into gitignored `_scratch/villa_official/`. Installed `psutil` + added stdlib Windows/POSIX fallback so Peak RSS is always measured (no `-1.0`).
+- **Hardened blind `estimate_spiral_outward_sense` (`CW`/`ACW`/`UNKNOWN`)** (`polar.py`): axial z-block bootstrap SE (eliminating `√N_rings` correlated-ring inflation), `min_ring_agreement >= 0.70`, physical pitch range `[0.3 × d_ref, 3.0 × d_ref]`, and transparent `reject_reason`. **Zero false positives across all 5 real scrolls**: `PHerc0211` = **`CW`** (`z=19.3, agree=0.93`); `PHercParis4`, `PHerc1667`, `PHerc0139_R2`, `PHerc0332` all cleanly abstain (`UNKNOWN`), including regression tests for `PHercParis4 ct-only` (`0.52` agreement) and `PHerc1667` (`-451.89 vx` pyramid-center artifact).
 
-All stores are scored identically (`tol_perp=12 vx`, `tol_z=12 vx`) on **2,281 human-annotated `relative_windings.json` pairs** (`145` GT points, `max Δw = 50`).
+### 1. `PHercParis4` (Scroll 1, `z=[15308, 15564)`, `r=[150, 1550]`): Fair Head-to-Head vs Official 7-GPU Neural Store
 
-| Method | GT Pairs Covered ↑ | Exact Int Δw % ↑ | ±1 Wrap % ↑ | MAE (wraps) ↓ | Scale Ratio (`Δw_pred/Δw_gt`) | `villa [3,15]` Coverage | Compute Cost & Bootstrap |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Official 7-GPU Neural** (`winding_model_3d_large_11`) | 101 / 2,281 (4.4%) | **95.0%** | **100.0%** | **0.188** | 0.964 | 28 / 1,046 (2.7%) | **77.8 GPU-hr** (`7×` GPUs) + `4,610`-patch checkpoint |
-| **`curlwind v0.5.0` (`ct+lasagna`)** | **598 / 2,281 (26.2%, `5.9×`)** | 82.9% | **100.0%** | 0.274 | **0.996** | **401 / 1,046 (38.3%, `14.3×`)** | **248 s CPU**, 0 patches, 0 training (94.2% zero-curl) |
-| **`curlwind v0.5.0` (`ct+m7`)** | 356 / 2,281 (15.6%) | 74.7% | **100.0%** | 0.324 | 0.993 | 221 / 1,046 (21.1%) | **254 s CPU**, 0 patches, 0 training (97.8% zero-curl) |
-| **`curlwind v0.5.0` (`ct-only`)** | 166 / 2,281 (7.3%) | 62.7% | 98.8% | 0.475 | 0.902 | 58 / 1,046 (5.5%) | **309 s CPU**, pure CT only (84.8% zero-curl) |
-| **`lasagna grad_mag` line integral** | 2,281 / 2,281 (100%) | 11.0% | 25.8% | 3.965 | **1.251** | — | PR #3100 failure mode (+25.1% overcount bias) |
+**Positioning**: On shared pairs, the official 7-GPU neural model (`77.8 GPU-hr` + `4,610`-patch seed) achieves **higher exact integer accuracy (`94.6%` vs `88.2%`–`91.8%`) and tighter P95 tail error (`0.50` vs `0.83–0.85` wraps)**. Zero-training CPU `curlwind` provides **complementary coverage** (`2.94×` higher coverage at equal ray count `N=36,720`, adding **505 new GT pairs** not covered by the neural store, and `100.0%` within `±1` wrap).
 
-![PHercParis4 Scroll 1 Head-to-Head vs Official 7-GPU Neural Store](docs/figures/fig7_phercparis4_vs_neural.png)
+| Evaluation | Official 7-GPU Neural | `curlwind v0.5.1` (`ct+lasagna`) | `curlwind v0.5.1` (`ct+m7`) |
+| :--- | ---: | ---: | ---: |
+| **Shared Intersection (`∩ ct+lasagna`, `n=93`)** | **94.6% exact** / 100% ±1 / MAE **0.182** / p95 **0.502** | 88.2% exact / 100% ±1 / MAE 0.232 / p95 0.854 | — |
+| **Shared Intersection (`∩ ct+m7`, `n=73`)** | **94.5% exact** / 100% ±1 / MAE 0.176 / p95 **0.519** | — | 91.8% exact / 100% ±1 / MAE **0.170** / p95 0.825 |
+| **Equal-Ray-Budget Coverage (`N=36,720`, 3 seeds)** | 4.43% (`n=101`) | **13.04% ± 1.18%** (`2.94×` eq. N) | **6.78% ± 0.93%** (`1.53×` eq. N) |
+| **Full-Store Complementary Coverage (`2,281` GT)** | 101 (`8` official-only) | 598 (`505` `curlwind`-only) | 356 (`283` `curlwind`-only) |
+| **UNION (`Official ∪ curlwind`)** | — | **606 / 2,281 (26.6%)** | **384 / 2,281 (16.8%)** |
 
-### 2. Unmodified Official `ScrollPrize/villa` (`54e1f07`) Diffeomorphic RK4 `SpiralAndTransform` (RTX 4060 CUDA)
+- **Verified `grad_mag` unit decoding**: `PHercParis4` `lasagna.json` sets `grad_mag_factor=0.25`, `grad_mag_encode_scale=1000.0`, `lasagna_scale=4.0` (matching `villa/config.py` and `losses.py` L1132 verbatim: `density_decode = 0.001` windings/L2-vx). Thus `lasagna grad_mag`'s **`1.251` scale ratio** (`11.0%` exact int, `MAE = 3.965`) is intrinsic to the `grad_mag` field, not a decoding bug.
 
-Every method shares identical unmodified `SpiralAndTransform(flow_integration_solver='rk4', steps=3)`, `iter_lasagna_losses(backend='dense')` normals, `get_symmetric_dirichlet_loss`, seed `42`, and matched `Adam` hyperparameters (`dr` lr=`2e-3`, others `2e-4`, `800` steps, `FIT_SPIRAL_TRITON=0`).
+![Fair Confound-Controlled PHercParis4 Comparison](docs/figures/fig7_phercparis4_vs_neural.png)
 
-- **`PHercParis4` (Scroll 1)** — wrong default `dr_init = 16.0` vs human GT median `26.33 vx`, evaluated on **2,281 held-out GT pairs**:
-  - `grad_mag_dense` (PR #3100 mode): `dr=16.38` (stuck), GT **`MAE = 8.194`**, scale ratio **`1.531`**, exact `5.3%`, `sym=0.152` (`51.1 s`)
-  - Official 7-GPU Neural store: `dr=16.71`, GT `MAE = 5.203`, scale ratio `1.329`, exact `14.2%`, `sym=0.163` (`61.7 s`)
-  - **`curlwind v0.5.0`**: **`dr=19.66`**, GT **`MAE = 2.347`** (**`3.49×`** better than `grad_mag`, **`2.22×`** faster/lower error than 7-GPU neural in 800 steps), scale ratio **`1.117`**, exact **`24.8%`**, `sym=0.160` (`61.0 s`)
-- **`PHerc0211` (First Letters 2026 — NO official neural store exists!)** — wrong `dr_init = 14.0`, blind zero-patch fit, evaluated on held-out official `crop1711`:
-  - `grad_mag_dense`: `dr=14.49`, `crop1711` single-sheet spread **`σ = 6.049` / `IQR = 6.646` wraps**, `mesh_MAE = 153.65 vx`, `ink_9um r = 0.099` (`49.0 s`)
-  - **`curlwind v0.5.0`**: **`dr=16.82`**, `crop1711` single-sheet spread **`σ = 4.154` (`-31.3%`) / `IQR = 4.425` (`-33.4%`) wraps**, `mesh_MAE = 146.70 vx`, `ink_9um r = 0.026` (`58.6 s`)
+### 2. Unmodified Official `ScrollPrize/villa` (`54e1f07`) RK4 `SpiralAndTransform` + `LazyMomentAdamW` (3 Seeds, `r_max=3200`)
 
-![Unmodified Official ScrollPrize/villa RK4 SpiralAndTransform on RTX 4060 CUDA](docs/figures/fig8_official_villa_rk4.png)
+Uses unmodified `LazyMomentAdamW`, **exact `fit_spiral.py` L2469–2503 5 `param_groups`** (no `dr×10` hack), `ExponentialLR` (final factor `0.3`), `base_lr = 3e-4`, `2,000` steps, **untruncated `r_max = 3200`** (all official 7-GPU rays retained), `dr_init = 16.0` vs GT median `26.33 vx`, `3` random seeds (`0, 1, 2`), evaluated on **100% held-out human GT**:
 
-### 3. Honest Limitations & Scope Notes (`v0.5.0`)
+| Condition (`2,000 / 30,000` steps, 3 seeds) | `dr_final` (`GT=26.33`) | `sym_dir` | `r≤1550` MAE (`n=2,281`) | `ALL radii` MAE (`n=2,429`) | `ALL` Scale Ratio | `ALL` Exact (`<0.5`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`grad_mag_dense`** | `16.41 ± 0.07` | 0.203 | `10.190 ± 0.109` | `9.695 ± 0.103` | `1.632 ± 0.008` | 9.0% |
+| **`official_7gpu_neural`** (untruncated) | `17.32 ± 0.03` | 0.200 | `7.698 ± 0.053` | `7.318 ± 0.048` | `1.474 ± 0.005` | 14.6% |
+| **`merged` (50% Official + 50% `curlwind`)** | `17.82 ± 0.01` | 0.197 | **`5.311 ± 0.047` (`−31.0%`)** | **`5.075 ± 0.047` (`−30.7%`)** | `1.305 ± 0.003` | **20.3%** |
+| **`curlwind v0.5.1`** (standalone CPU) | `18.11 ± 0.01` | 0.186 | **`4.013 ± 0.033`** | **`3.875 ± 0.031`** | **`1.223 ± 0.004`** | 19.8% |
 
-- **Blind zero-patch `PHerc0211` `ink_9um` renders**: The `crop1711` mesh fidelity gate achieves `r = 0.757` against official `ink_9um` letters, but neither blind zero-patch 800-step RK4 fit lands on the single-micron wrap (`mesh_MAE = 147–154 vx`, `r = 0.026–0.099`). `curlwind` fixes winding *spacing* and tightens single-sheet constancy (`-31.3%`), not the global radial-crush phase offset that requires patch anchors in full `villa` runs.
-- **Blind `spiral_outward_sense` (`CW`/`ACW`)**: Harmonic-debiased WLS matches official `ScrollPrize/villa` sign convention exactly (`CW` / `ACW`, verified by round-trip unit test against `SpiralAndTransform`) and recovers `PHerc0211` cleanly (**`CW`, `z=18.0`, `93.1%` ring agreement**) and `PHercParis4 ct-only` (**`CW`, `z=3.1`**, matching the official README). Under severe radial crushing (`PHercParis4` `same_windings` `cid=93` varies `346 vx` over `176°` vs `~19 vx` pitch, an `18:1` nuisance ratio), `ct+lasagna`/`ct+m7` honestly abstain (`UNKNOWN`) rather than guessing; `PHerc0139_R2`/`PHerc0332` also abstain (`UNKNOWN`), and `PHerc1667`'s coarse blind pyramid centerline yields an unreliable saturated magnitude (`-451.89`).
-- **800-step `PHercParis4` RK4 gap vs 7-GPU neural store**: Both stores used the exact same unmodified `WindingInferenceStore`, shell ROI, optimizer, and step budget. The 2.22× lower MAE of `curlwind` in 800 steps reflects its uniform ray coverage across `r=[150, 1550]` compared to the global 7-GPU store's broader radial distribution (and its `dr_per_winding=16.0` neural cache source).
+**Key practical takeaway**: Combining 50% zero-training CPU `curlwind` rays with 50% official 7-GPU neural rays in a native verified multi-shard `winding_inference_crossings` v1 store cuts 2,000-step cold-start error by **`−30.7%`** across all radii (`7.318 → 5.075`) and achieves the highest exact accuracy (`20.3%`).
+
+![Unmodified Official ScrollPrize/villa RK4 + LazyMomentAdamW 3-Seed Benchmark](docs/figures/fig8_official_villa_rk4.png)
+
+### 3. Honest Limitations & Scope Notes (`v0.5.1`)
+
+- **Convergence horizon**: At `2,000` steps (vs `villa`'s `30,000`-step production budget), **none** of the 4 conditions have fully converged to `dr = 26.33` (`dr_final = 16.41–18.11`, `MAE = 3.88–9.70` wraps). These results measure **cold-start convergence speed & store complementarity**, not final converged accuracy surpassing the 7-GPU neural model.
+- **No direct C++ `fit_spiral.py` run yet**: Benchmarks drive unmodified `SpiralAndTransform`, `LazyMomentAdamW`, `iter_lasagna_losses`, `get_winding_inference_losses`, and `WindingInferenceStore` directly in PyTorch CUDA (`FIT_SPIRAL_TRITON=0`), but have not yet executed the full `fit_spiral.py` entrypoint with compiled C++ `vc_object_store`.
+- **`PHerc0211` blind zero-patch RK4 + `ink_9um` (moved from headline)**: In the `v0.5.0` blind zero-patch 800-step test (`dr_init=14.0`, no official neural store exists), `curlwind` reduced `crop1711` single-sheet spread (`σ: 6.049 → 4.154`), but **neither** blind fit landed on the exact papyrus wrap (`mesh_MAE = 147–154 vx`, `ink_9um r = 0.026–0.099` vs `crop1711` mesh gate `r = 0.757`). Global radial-crush phase requires patch anchors in full `villa` runs.
+- **Blind `spiral_outward_sense` coverage**: Hardened `v0.5.1` eliminates false positives (0/5) by abstaining (`UNKNOWN`) on heavily crushed regions (`PHercParis4`, `PHerc0139_R2`, `PHerc0332`) and off-center pyramid axes (`PHerc1667`). Only cleaner circular scrolls (`PHerc0211`: `CW`, `z=19.3`, `93.1%`) return a confident call.
+
+---
+
+## What's New in v0.5.0 (Superseded by v0.5.1)
+
+Initial release adding the `PHercParis4` (Scroll 1) benchmark, unmodified `ScrollPrize/villa` RK4 validation, blind `spiral_outward_sense` (`CW`/`ACW`), and `sample_lasagna_to_polar`. Its single-seed 800-step RK4, density-unmatched coverage, and naive-SE `CW`/`ACW` claims were **superseded and corrected in `v0.5.1` above**.
 
 ---
 
