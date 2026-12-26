@@ -1,17 +1,19 @@
 # AGENTS.md — `curlwind` Handoff Guide
 
-> Updated 2026-12-26 (`v0.5.1`). Read this before modifying `f:\ai\test\curlwind`.
+> Updated 2026-12-27 (`v0.6.0`). Read this before modifying `f:\ai\test\curlwind`.
 
 ## 1. Project Summary
 
-- **Purpose**: Vesuvius Challenge 2026 Open Problem #4 (*Automated Winding Constraints for `spiral-fitting`*) — zero-training, CPU-only, constant-memory streaming, 100%-blind-centerline discrete Burgers-vector + CT ghost-sheet guard relative-winding generator, verified unmodified against official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore`, unmodified `ScrollPrize/villa` (`54e1f07`) diffeomorphic RK4 `SpiralAndTransform` + `LazyMomentAdamW`, and `volume-cartographer/core/src/PointCollections.cpp` v1.
-- **GitHub**: `https://github.com/Lishishui/curlwind` (MIT, `v0.5.1`).
+- **Purpose**: Vesuvius Challenge 2026 Open Problem #4 (*Automated Winding Constraints for `spiral-fitting`*) — zero-training, CPU-only, constant-memory streaming, 100%-blind-centerline discrete Burgers-vector + CT ghost-sheet guard relative-winding generator, verified unmodified against official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore`, unmodified `ScrollPrize/villa` (`54e1f07`) `fit_spiral.py` CLI (WSL2 Ubuntu 24.04 + compiled C++ `vc_object_store`/`vc_reader`/`vc_spiral` + Linux Triton `3.6.0`), and `volume-cartographer/core/src/PointCollections.cpp` v1.
+- **GitHub**: `https://github.com/Lishishui/curlwind` (MIT, `v0.6.0`).
 - **Parent workspace boundary**: Operate only inside `f:\ai\test\curlwind\`. Reads `f:\ai\test\sheetlock\data_cache\` strictly read-only as fallback cache. Never commit `data_cache/`, `outputs/`, or `_scratch/`.
 
 ## 2. Key Modules & Scripts
 
 | Path | Role |
 | :--- | :--- |
+| `scripts/setup_villa_wsl2.sh` | Portable WSL2 Ubuntu setup script building pinned `ScrollPrize/villa` (`54e1f07`) C++ `vc_reader`, `vc_object_store`, `vc_spiral`, PyTorch `2.11.0+cu128`, and Triton `3.6.0` (default `-j2` safe for 8 GiB VMs) |
+| `scripts/plot_fig9_fit_spiral_cli.py` | Renders `docs/figures/fig9_fit_spiral_cli_e2e.png` from `benchmarks/results_fit_spiral_cli.json` |
 | `scripts/fetch_villa_official.py` | One-command reproducible fetcher for pinned `ScrollPrize/villa` (`54e1f07`) pure-PyTorch modules (incl. `lazy_moment_adamw.py`) with SHA-256 verification into `_scratch/villa_official/` |
 | `src/curlwind/io_s3.py` | S3 Zarr v2 reader, `lasagna` v2 decoder, direct-to-polar `sample_lasagna_to_polar` (`90×` less RAM), `load_transformed_umbilicus` (`3×4` affine), `estimate_umbilicus_from_pyramid` (`L5` blind centroid) |
 | `src/curlwind/polar.py` | Cylindrical slab resampler, exact `(1/r) ∂f/∂θ` isotropic TLS minor-eigenvector slopes, `lasagna` normal blending, hardened `v0.5.1` blind `estimate_spiral_outward_sense` (z-block bootstrap SE, `ring_agreement >= 0.70`, `[0.3d, 3.0d]` physical pitch range, `reject_reason`) |
@@ -22,7 +24,7 @@
 | `src/curlwind/gpu_fit.py` | PyTorch CUDA GPU `spiral-fitting` validator (`fit_winding_field_gpu_from_store`) supporting `loss_mode="all_pairs"` (`δ=0.25`) and official `"villa_split"` (`[3, 15]` + `Δw=1`, `δ=0.5`) plus `same_winding_npz` |
 | `src/curlwind/cli.py` | `curlwind extract` (immediate streaming branch, `--tile-z`, `--overlap-z`, modality-aware guide, blind `spiral_outward_sense` summary) and `curlwind verify` |
 | `src/curlwind/winding_fit.py` | Downstream CPU L-BFGS-B Huber (`δ=0.25`) cylindrical winding-field fitter |
-| `benchmarks/` | `run_real_benchmarks.py`, `run_streaming_1024.py`, `run_gpu_spiral_fit.py`, `run_phercparis4_benchmark.py`, `run_phercparis4_fair_eval.py`, `run_official_villa_rk4_v051.py`, `make_figures.py`, `make_figures_v050.py` (`docs/figures/fig1..fig8.png`) |
+| `benchmarks/` | `run_real_benchmarks.py`, `run_streaming_1024.py`, `run_gpu_spiral_fit.py`, `run_phercparis4_benchmark.py`, `run_phercparis4_fair_eval.py`, `run_official_villa_rk4_v051.py`, `run_fit_spiral_wsl2.py`, `results_fit_spiral_cli.json`, `make_figures.py`, `make_figures_v050.py` (`docs/figures/fig1..fig9.png`) |
 | `tests/` | 28 CPU tests + 3 CUDA/villa tests (`test_v030.py`, `test_v040.py`, `test_v050.py`, `test_villa_contract.py`, `test_synthetic_topology.py`, `test_lasagna_decode.py`) |
 
 ## 3. Commands
@@ -33,3 +35,5 @@
 - Fair `PHercParis4` intersection / density-matched / 5-scroll sense eval: `.venv\Scripts\python.exe benchmarks\run_phercparis4_fair_eval.py`
 - 3-seed official `villa` RK4 + `LazyMomentAdamW` sweep (`r_max=3200`, 4 conditions incl. 50/50 merged): `f:\ai\test\sheetlock\.venv\Scripts\python.exe benchmarks\run_official_villa_rk4_v051.py --steps 2000 --base-lr 3e-4 --seeds 0 1 2 --log-every 400`
 - Regenerate `fig7`/`fig8`: `.venv\Scripts\python.exe benchmarks\make_figures_v050.py`
+- WSL2 unmodified `fit_spiral.py` CLI (`v0.6.0`, runs inside `/root/villa_p2/villa/spiral-fitting` after `scripts/setup_villa_wsl2.sh`): `run_fit_spiral_wsl2.py prepare` → `run --steps 10000 --seeds 0 --tag cli_10k` → `eval --tag cli_10k --out /mnt/f/ai/test/curlwind/benchmarks/results_fit_spiral_cli.json` (verified `0` nonfinite grads, `21.4 it/s`, `~2.3 GiB` VRAM on RTX 4060; `official_7gpu_neural` MAE `1.322`, `merged_50_50` exact `33.6%` / `±1` `51.5%` / ratio `1.055`, `curlwind_v051` MAE `1.382` / `shell_err 0.774 vx`, `grad_mag` P95 `3.485`)
+- Regenerate `fig9`: `.venv\Scripts\python.exe scripts\plot_fig9_fit_spiral_cli.py`

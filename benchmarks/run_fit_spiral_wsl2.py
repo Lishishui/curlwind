@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""End-to-end unmodified ScrollPrize/villa fit_spiral.py CLI benchmark (WSL2 Linux + C++ vc_object_store + Triton).
+
+Subcommands (run inside WSL2 with villa's Python 3.14 .venv):
+  prepare  Build phercparis4_outer_shell.vcobj and the 4 input manifests.
+  run      Execute unmodified fit_spiral.py CLI for chosen conditions/steps/seeds.
+  eval     Evaluate saved checkpoint_fitted.ckpt files on held-out PHercParis4 GT.
+
+Example:
+  cd /root/villa_p2/villa/spiral-fitting
+  .venv/bin/python /mnt/f/ai/test/curlwind/benchmarks/run_fit_spiral_wsl2.py prepare
+  .venv/bin/python /mnt/f/ai/test/curlwind/benchmarks/run_fit_spiral_wsl2.py run --conditions curlwind_v051 --steps 200 --seeds 0 --tag smoke
+  .venv/bin/python /mnt/f/ai/test/curlwind/benchmarks/run_fit_spiral_wsl2.py eval --tag smoke --out /tmp/smoke_eval.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+VILLA_DIR = Path(os.environ.get("VILLA_DIR", "/root/villa_p2/villa/spiral-fitting"))
+DATA_ROOT = Path(os.environ.get("P2_DATA_ROOT", "/root/villa_p2/data"))
+CACHE_DIR = Path(os.environ.get("P2_CACHE_DIR", "/root/villa_p2/cache"))
+RUNS_ROOT = Path(os.environ.get("P2_RUNS_ROOT", "/root/villa_p2/runs"))
+
+VOLUME_UUID = "20260411134726"
+Z_BEGIN = 15308
+Z_END = 15564
+BASE_SHAPE_L2 = [18946, 8174, 8174]
+VOXEL_SIZE_UM = 9.6
+SENSE = "CW"
+
+LASAGNA_MANIFEST_NAME = "PHercParis4-20260411134726-las-sd2-5b17ff6c.lasagna.json"
+OUTER_SHELL_NS = str(uuid.uuid5(uuid.NAMESPACE_DNS, "curlwind.phercparis4.outer_shell"))
+
+CONDITIONS: Dict[str, Dict[str, Any]] = {
+    "grad_mag": {
+        "dense_spacing_mode": "grad_mag",
+        "input_use_gradient_magnitude": True,
+        "input_use_winding_inference": False,
+        "store_rel": None,
+    },
+    "official_7gpu_neural": {
+        "dense_spacing_mode": "winding_model",
+        "input_use_gradient_magnitude": False,
+        "input_use_winding_inference": True,
+        "store_rel": "stores/official_7gpu",
+    },
+    "curlwind_v051": {
+        "dense_spacing_mode": "winding_model",
+        "input_use_gradient_magnitude": False,
+        "input_use_winding_inference": True,
+        "store_rel": "stores/curlwind_v051",
+    },
+    "merged_50_50": {
+        "dense_spacing_mode": "winding_model",
+        "input_use_gradient_magnitude": False,
+        "input_use_winding_inference": True,
+        "store_rel": "stores/merged_50_50",
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def manifest_path(cond: str) -> Path:
+    return DATA_ROOT / f"inputs_{cond}.json"
+
+
+def store_vcobj_path() -> Path:
+    return DATA_ROOT / "phercparis4_outer_shell.vcobj"
+
+
+def cmd_prepare(_args: argparse.Namespace) -> None:
+    sys.path.insert(0, str(VILLA_DIR))
+    from vc_object_store import ObjectStore
+
+    vcobj = store_vcobj_path()
+    shell_dir = DATA_ROOT / "outer_shell"
+    if not shell_dir.is_dir():
+        raise FileNotFoundError(f"Missing outer_shell dir: {shell_dir}")
+
+    if vcobj.exists():
+        print(f"Removing existing {vcobj} for clean rebuild")
+        for p in vcobj.parent.glob(vcobj.name + "*"):
+            p.unlink()
+
+    print(f"Creating {vcobj} with official outer_shell tagged 'spiral-outer-shell'...")
+    from tifxyz import load_tifxyz
+    shell = load_tifxyz(str(shell_dir))
+    zyxs = shell.zyxs.numpy().astype(np.float32)
+    invalid = np.all(zyxs == -1, axis=-1)
+    xyz = np.ascontiguousarray(zyxs[..., ::-1], dtype="<f4")
+    xyz[invalid] = -1.0
+    scale = [float(v) for v in shell.scale.tolist()]
+    arrays = [
+        {"name": "points", "dtype": "<f4", "shape": list(xyz.shape), "data": xyz.tobytes()},
+    ]
+    with ObjectStore.create(str(vcobj), author="curlwind-p2") as db:
+        uid = db.upsert_object({
+            "kind": "surface",
+            "tags": ["spiral-outer-shell"],
+            "meta": {"coordinates": {"volume_uuid": VOLUME_UUID, "scale_factor": 1}, "source_uuid": str(shell.uuid)},
+        })
+        db.put_geometry(uid, {"kind": "surface", "attributes": {"scale": scale}, "arrays": arrays})
+        objs = db.objects_by_kind("surface")
+        print(f"Surface objects in store: {len(objs)}")
+        for o in objs:
+            print(" ", o.get("uuid"), o.get("tags"), o.get("meta", {}).get("coordinates"))
+
+    # Write all 4 schema_version=1 manifests
+    las_manifest = str(DATA_ROOT / "lasagna" / LASAGNA_MANIFEST_NAME)
+    umb_path = str(DATA_ROOT / "umbilicus.json")
+    for cond, spec in CONDITIONS.items():
+        doc: Dict[str, Any] = {
+            "schema_version": 1,
+            "volume_uuid": VOLUME_UUID,
+            "scroll": {
+                "name": "PHercParis4",
+                "voxel_size_um": VOXEL_SIZE_UM,
+                "base_shape_zyx": BASE_SHAPE_L2,
+                "spiral_outward_sense": SENSE,
+            },
+            "umbilicus": {"path": umb_path, "coordinate_scale": 1},
+            "lasagna": {"manifest": las_manifest},
+        }
+        if spec["store_rel"] is not None:
+            st = DATA_ROOT / spec["store_rel"]
+            if not (st / "manifest.json").is_file():
+                raise FileNotFoundError(f"Missing crossing store manifest: {st / 'manifest.json'}")
+            doc["winding_inference"] = str(st)
+        out = manifest_path(cond)
+        out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {out}")
+
+    # Verify store acceptance with official object_store_inputs.py
+    print("Verifying store with official object_store_inputs.py...")
+    res = subprocess.run(
+        [sys.executable, str(VILLA_DIR / "object_store_inputs.py"), str(vcobj), "--z-begin", str(Z_BEGIN), "--z-end", str(Z_END)],
+        cwd=str(VILLA_DIR),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    print(res.stdout)
+
+
+def build_config_overrides(cond: str, steps: int, seed: int, lr: float | None = None) -> Dict[str, Any]:
+    spec = CONDITIONS[cond]
+    overrides: Dict[str, Any] = {
+        "z_begin": Z_BEGIN,
+        "z_end": Z_END,
+        "fit_volume_uuid": VOLUME_UUID,
+        "fit_volume_level": 0,
+        "optimizer_random_seed": int(seed),
+        "optimizer_num_training_steps": int(steps),
+        "object_store_refresh_links": False,
+        "output_save_png_visualizations": False,
+        "input_use_verified_patches": False,
+        "input_use_fibers": False,
+        "input_use_tracks": False,
+        "input_use_fiber_directions": False,
+        "input_use_pcl_absolute": False,
+        "input_use_pcl_relative": False,
+        "input_use_pcl_same_winding": False,
+        "input_use_pcl_drawn_control_points": False,
+        "input_use_patch_overlaps": False,
+        "input_use_normals": True,
+        "input_use_gradient_magnitude": bool(spec["input_use_gradient_magnitude"]),
+        "input_use_winding_inference": bool(spec["input_use_winding_inference"]),
+        "input_use_outer_shell": True,
+        "dense_spacing_mode": spec["dense_spacing_mode"],
+    }
+    if lr is not None:
+        overrides["optimizer_learning_rate"] = float(lr)
+    return overrides
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    tag_root = RUNS_ROOT / args.tag
+    tag_root.mkdir(parents=True, exist_ok=True)
+    vcobj = store_vcobj_path()
+
+    for seed in args.seeds:
+        for cond in args.conditions:
+            run_dir = tag_root / f"{cond}_s{seed}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            metrics_path = run_dir / "metrics.jsonl"
+            if metrics_path.exists():
+                metrics_path.unlink()
+            log_path = run_dir / "fit_spiral.log"
+            overrides = build_config_overrides(cond, args.steps, seed, lr=args.lr)
+
+            env = os.environ.copy()
+            env["WANDB_MODE"] = "disabled"
+            env["FIT_SPIRAL_OUT_DIR"] = str(tag_root)
+            env["FIT_SPIRAL_RUN_DIR"] = str(run_dir)
+            env["FIT_SPIRAL_METRICS_HISTORY"] = str(metrics_path)
+            env["FIT_SPIRAL_CONFIG_OVERRIDES"] = json.dumps(overrides)
+            env.pop("FIT_SPIRAL_TRITON", None)  # keep native Linux Triton active!
+
+            cmd = [
+                sys.executable,
+                str(VILLA_DIR / "fit_spiral.py"),
+                "--inputs", str(manifest_path(cond)),
+                "--object-store", str(vcobj),
+                "--cache", str(CACHE_DIR),
+            ]
+            print(f"\n=== Running {cond} seed={seed} steps={args.steps} lr={args.lr or 'default(3e-5)'} ===", flush=True)
+            t0 = time.monotonic()
+            with log_path.open("w", encoding="utf-8") as lf:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(VILLA_DIR),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    lf.write(line)
+                    if any(k in line for k in ("ERROR", "Traceback", "WARNING", "iter ", "iteration", "scaled per-step", "Triton", "triton", "peak", "Peak", "saved", "Saved", "finished", "Finished", "winding_inference")):
+                        print("  " + line.rstrip(), flush=True)
+                rc = proc.wait()
+            wall = time.monotonic() - t0
+            meta = {
+                "condition": cond,
+                "seed": seed,
+                "steps": args.steps,
+                "lr_override": args.lr,
+                "returncode": rc,
+                "wall_seconds": wall,
+                "cmd": cmd,
+                "overrides": overrides,
+            }
+            (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            print(f"=== Done {cond} s={seed}: rc={rc} wall={wall:.2f}s ({wall / max(1, args.steps) * 1000:.2f} s/1k steps) ===", flush=True)
+            if rc != 0:
+                tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+                print("\n".join(tail))
+                raise SystemExit(rc)
+
+
+def _build_umb_curve_xy(umb_path: Path):
+    doc = json.loads(umb_path.read_text(encoding="utf-8"))
+    cps = sorted(doc["control_points"], key=lambda p: float(p["z"]))
+    zs = np.array([float(p["z"]) for p in cps], dtype=np.float64)
+    ys = np.array([float(p["y"]) for p in cps], dtype=np.float64)
+    xs = np.array([float(p["x"]) for p in cps], dtype=np.float64)
+    return zs, ys, xs
+
+
+def _load_gt_pairs(umb_zs, umb_ys, umb_xs) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
+    rw = json.loads((DATA_ROOT / "relative_windings.json").read_text(encoding="utf-8"))
+    cols = rw.get("collections", rw)
+    all_pairs, r1550_pairs, dr_s = [], [], []
+    for cid, c in cols.items():
+        pts = []
+        for _pid, p in c.get("points", {}).items():
+            if "p" not in p or p.get("wind_a") is None:
+                continue
+            x, y, z = float(p["p"][0]), float(p["p"][1]), float(p["p"][2])
+            if not (Z_BEGIN <= z < Z_END):
+                continue
+            cx = float(np.interp(z, umb_zs, umb_xs))
+            cy = float(np.interp(z, umb_zs, umb_ys))
+            r = math.hypot(x - cx, y - cy)
+            pts.append((float(p["wind_a"]), [z, y, x], r))
+        pts.sort(key=lambda t: t[0])
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                dw = pts[j][0] - pts[i][0]
+                if dw <= 0:
+                    continue
+                rec = {"cid": str(cid), "a": pts[i][1], "b": pts[j][1], "dw_gt": dw}
+                all_pairs.append(rec)
+                if 150.0 <= pts[i][2] <= 1550.0 and 150.0 <= pts[j][2] <= 1550.0:
+                    r1550_pairs.append(rec)
+                    if dw >= 3:
+                        dr_s.append((pts[j][2] - pts[i][2]) / dw)
+    return r1550_pairs, all_pairs, float(np.median(dr_s))
+
+
+def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) -> Dict[str, Any]:
+    import torch
+    sys.path.insert(0, str(VILLA_DIR))
+    import checkpoint_io
+    import sample_spiral
+    from transforms import SpiralAndTransform
+
+    ckpt = checkpoint_io.load_checkpoint_cpu(str(ckpt_path))
+    cfg = ckpt["resolved_config"]
+    z_lo_m = int(ckpt["z_begin"])
+    z_hi_m = int(ckpt["z_end"])
+    z_margin = int(cfg["model_flow_bounds_z_margin"])
+    r_box = float(cfg["model_flow_bounds_radius"])
+
+    sd = ckpt["spiral_and_transform"]
+    # Infer exact umbilicus tensor length from checkpoint state_dict if present, else compute with z_margin
+    if "umbilicus_zyx" in sd:
+        umb_t = sd["umbilicus_zyx"].to(device="cuda", dtype=torch.float32)
+    else:
+        zs_grid = np.arange(z_lo_m - z_margin, z_hi_m + z_margin + 1, dtype=np.float64)
+        ys_grid = np.interp(zs_grid, umb_zs, umb_ys)
+        xs_grid = np.interp(zs_grid, umb_zs, umb_xs)
+        umb_t = torch.from_numpy(np.stack([zs_grid, ys_grid, xs_grid], axis=-1).astype(np.float32)).cuda()
+
+    if "flow_min_corner_zyx" in sd and "flow_max_corner_zyx" in sd:
+        fmin = sd["flow_min_corner_zyx"].to(device="cuda", dtype=torch.float32)
+        fmax = sd["flow_max_corner_zyx"].to(device="cuda", dtype=torch.float32)
+    else:
+        fmin = torch.tensor([float(z_lo_m - z_margin), -r_box, -r_box], dtype=torch.float32, device="cuda")
+        fmax = torch.tensor([float(z_hi_m + z_margin), r_box, r_box], dtype=torch.float32, device="cuda")
+
+    model = SpiralAndTransform(
+        flow_integration_steps=int(cfg["model_num_flow_integration_steps"]),
+        flow_integration_solver=str(cfg["model_flow_integration_solver"]),
+        flow_min_corner_zyx=fmin,
+        flow_max_corner_zyx=fmax,
+        umbilicus_zyx=umb_t,
+        config=cfg,
+        spiral_outward_sense=str(ckpt["spiral_outward_sense"]),
+    ).cuda()
+    model.load_state_dict(sd, strict=True)
+    model.eval()
+
+    def score_pairs(pairs):
+        pa = torch.tensor([p["a"] for p in pairs], dtype=torch.float32, device="cuda")
+        pb = torch.tensor([p["b"] for p in pairs], dtype=torch.float32, device="cuda")
+        dw_gt = np.array([p["dw_gt"] for p in pairs], dtype=np.float64)
+        pts = torch.stack([pa, pb], dim=1)
+        with torch.no_grad():
+            dr = model.get_dr_per_winding()
+            s2sp = model.get_slice_to_spiral_transform()
+            sp = s2sp(pts.reshape(-1, 3)).reshape(-1, 2, 3)
+            th, _r, sh = sample_spiral.get_theta_and_radii(sp[..., 1:], dr)
+            unw, _ = sample_spiral.unwrap_shifted_radii(th, sh, dr, dim=-1)
+            dw_pred = ((unw[:, 1] - unw[:, 0]) / dr).cpu().numpy()
+        ok = np.isfinite(dw_pred)
+        err = np.abs(dw_pred[ok] - dw_gt[ok])
+        rat = dw_pred[ok] / np.maximum(dw_gt[ok], 1e-6)
+        return {
+            "n": int(ok.sum()),
+            "mae": float(err.mean()),
+            "p95": float(np.percentile(err, 95)),
+            "exact_0p5": float((err < 0.5).mean()),
+            "within_1p0": float((err <= 1.0).mean()),
+            "median_scale_ratio": float(np.median(rat)),
+        }
+
+    with torch.no_grad():
+        dr_val = float(model.get_dr_per_winding().item())
+
+    return {
+        "completed_iterations": int(ckpt["completed_iterations"]),
+        "checkpoint_sha256": sha256_file(ckpt_path),
+        "model_state_sha256": ckpt.get("model_state_sha256"),
+        "winding_inference_fingerprint": ckpt.get("winding_inference_fingerprint"),
+        "object_store_digest": (ckpt.get("input_manifest") or {}).get("object_store_digest"),
+        "dr_final": dr_val,
+        "optimizer_learning_rate": float(cfg["optimizer_learning_rate"]),
+        "eval_r1550": score_pairs(r1550_pairs),
+        "eval_all_radii": score_pairs(all_pairs),
+        "resolved_sample_counts": {k: v for k, v in cfg.items() if k.startswith("sample_count_")},
+    }
+
+
+def _read_metrics_history(path: Path) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def cmd_eval(args: argparse.Namespace) -> None:
+    import torch
+    import triton
+
+    tag_root = RUNS_ROOT / args.tag
+    umb_zs, umb_ys, umb_xs = _build_umb_curve_xy(DATA_ROOT / "umbilicus.json")
+    r1550_pairs, all_pairs, dr_gt_median = _load_gt_pairs(umb_zs, umb_ys, umb_xs)
+
+    villa_sha = subprocess.check_output(
+        ["git", "-C", str(VILLA_DIR.parent), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    results: Dict[str, Any] = {
+        "schema": "curlwind_fit_spiral_cli_v1",
+        "villa_commit": villa_sha,
+        "python_version": sys.version.split()[0],
+        "torch_version": torch.__version__,
+        "triton_version": triton.__version__,
+        "cuda_device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "triton_enabled": os.environ.get("FIT_SPIRAL_TRITON", "1") != "0",
+        "roi": {"z_begin": Z_BEGIN, "z_end": Z_END, "r_max_flow_bounds": 3200},
+        "dr_true_gt_median": dr_gt_median,
+        "n_gt_r_le_1550": len(r1550_pairs),
+        "n_gt_all_radii": len(all_pairs),
+        "tag": args.tag,
+        "conditions": {},
+    }
+
+    for run_dir in sorted(tag_root.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        meta_file = run_dir / "run_meta.json"
+        ckpt_file = run_dir / "checkpoint_fitted.ckpt"
+        if not meta_file.is_file() or not ckpt_file.is_file():
+            continue
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        cond = meta["condition"]
+        print(f"Evaluating {run_dir.name} ...", flush=True)
+        ev = _eval_ckpt(ckpt_file, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs)
+        hist = _read_metrics_history(run_dir / "metrics.jsonl")
+        log_txt = (run_dir / "fit_spiral.log").read_text(encoding="utf-8", errors="replace") if (run_dir / "fit_spiral.log").is_file() else ""
+        store_manifest_info = None
+        if CONDITIONS[cond]["store_rel"] is not None:
+            sm = json.loads((DATA_ROOT / CONDITIONS[cond]["store_rel"] / "manifest.json").read_text(encoding="utf-8"))
+            store_manifest_info = {"num_rays": sm.get("num_rays"), "num_crossings": sm.get("num_crossings"), "fingerprint": sm.get("fingerprint")}
+
+        last_m = hist[-1]["metrics"] if hist else {}
+        rec = {
+            "run_dir": str(run_dir),
+            "seed": meta["seed"],
+            "steps": meta["steps"],
+            "wall_seconds": meta["wall_seconds"],
+            "sec_per_1k_steps": meta["wall_seconds"] / max(1, meta["steps"]) * 1000.0,
+            "store_info": store_manifest_info,
+            "last_metrics": last_m,
+            "metrics_history": hist,
+            "log_mentions_triton_disabled": ("FIT_SPIRAL_TRITON" in log_txt and "disabled" in log_txt.lower()),
+            **ev,
+        }
+        results["conditions"].setdefault(cond, {"runs": []})["runs"].append(rec)
+        print(
+            f"  [{cond} s={meta['seed']}] steps={ev['completed_iterations']} dr={ev['dr_final']:.3f} "
+            f"r<=1550 MAE={ev['eval_r1550']['mae']:.3f} ex={ev['eval_r1550']['exact_0p5']*100:.1f}% | "
+            f"ALL MAE={ev['eval_all_radii']['mae']:.3f} ex={ev['eval_all_radii']['exact_0p5']*100:.1f}% "
+            f"rat={ev['eval_all_radii']['median_scale_ratio']:.3f} wall={meta['wall_seconds']:.1f}s",
+            flush=True,
+        )
+
+    for cond, entry in results["conditions"].items():
+        runs = entry["runs"]
+        if len(runs) > 1:
+            entry["summary"] = {
+                "dr_final_mean": float(np.mean([r["dr_final"] for r in runs])),
+                "dr_final_std": float(np.std([r["dr_final"] for r in runs])),
+                "r1550_mae_mean": float(np.mean([r["eval_r1550"]["mae"] for r in runs])),
+                "r1550_mae_std": float(np.std([r["eval_r1550"]["mae"] for r in runs])),
+                "r1550_exact_mean": float(np.mean([r["eval_r1550"]["exact_0p5"] for r in runs])),
+                "all_mae_mean": float(np.mean([r["eval_all_radii"]["mae"] for r in runs])),
+                "all_mae_std": float(np.std([r["eval_all_radii"]["mae"] for r in runs])),
+                "all_exact_mean": float(np.mean([r["eval_all_radii"]["exact_0p5"] for r in runs])),
+                "all_ratio_mean": float(np.mean([r["eval_all_radii"]["median_scale_ratio"] for r in runs])),
+                "wall_seconds_mean": float(np.mean([r["wall_seconds"] for r in runs])),
+            }
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(f"\nSaved evaluation report to {out_path}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("prepare")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--conditions", nargs="+", choices=list(CONDITIONS), default=list(CONDITIONS))
+    p_run.add_argument("--steps", type=int, required=True)
+    p_run.add_argument("--seeds", nargs="+", type=int, default=[0])
+    p_run.add_argument("--lr", type=float, default=None)
+    p_run.add_argument("--tag", required=True)
+    p_ev = sub.add_parser("eval")
+    p_ev.add_argument("--tag", required=True)
+    p_ev.add_argument("--out", required=True)
+    args = ap.parse_args()
+    if args.cmd == "prepare":
+        cmd_prepare(args)
+    elif args.cmd == "run":
+        cmd_run(args)
+    elif args.cmd == "eval":
+        cmd_eval(args)
+
+
+if __name__ == "__main__":
+    main()

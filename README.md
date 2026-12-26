@@ -6,6 +6,36 @@
 
 ---
 
+## What's New in v0.6.0 (Unmodified Official `fit_spiral.py` CLI + C++ `vc_object_store` + Linux Triton)
+
+`v0.6.0` completes the end-to-end integration test against the **completely unmodified official `ScrollPrize/villa` (`54e1f07`) `spiral-fitting/fit_spiral.py` CLI entrypoint** inside WSL2 Ubuntu 24.04 (`Python 3.14.11`), compiling and loading the real C++ **`vc_object_store`**, **`vc_reader`**, and **`vc_spiral`** extensions (`45/45` official smoke tests pass) alongside **PyTorch `2.11.0+cu128`**, native **Linux Triton `3.6.0`**, and `phercparis4_outer_shell.vcobj` tagged `spiral-outer-shell` on an **NVIDIA GeForce RTX 4060 Laptop GPU (8 GB)**.
+
+- **Resource & stability verification**: `35,759,113` trainable parameters (full `voxel_res=16`, `2` flow stages, `outer_shell` + `lasagna normals` resident pool `678/1,010` bricks = `0.33 GiB`), **`~2.3 GiB` VRAM**, **`1.35–1.36 GiB` Peak RSS**, **`21.4 it/s` steady state** (`39.9–47.9 s / 1k` steps), **`0.0` `nonfinite_grad_steps`** across all `4 × 10,000` iterations.
+- **Unmodified `WindingInferenceStore` ingestion**: `curlwind_v051` loads `186,349` rays / `1,006,153` crossings (`0` dropped, `0` inward rays flipped); `merged_50_50` loads `67,270` rays / `761,666` crossings; `official_7gpu_neural` loads `1,147,551` rays / `22,706,484` crossings. All three `winding_model` runs share the identical `object_store_digest` (`44a11b0d...`).
+
+### `PHercParis4` (Scroll 1, `z=[15308, 15564)`, `10,000 / 30,000` steps, default `lr=3e-5`, seed `0`, zero patches/PCLs/fibers/tracks)
+
+All numbers are copied verbatim from [`benchmarks/results_fit_spiral_cli.json`](benchmarks/results_fit_spiral_cli.json) and evaluated on **100% held-out Scroll 1 human GT `relative_windings.json`** (`r≤1550`: `2,281` pairs; `ALL radii`: `2,429` pairs):
+
+| Condition (`fit_spiral.py` CLI) | `dr_final` (`GT=26.33`) | `r≤1550` MAE / P95 | `r≤1550` Exact / ±1 / Ratio | `ALL` MAE / P95 | `ALL` Exact / ±1 / Ratio | `shell_err` (vx) | `sym_dir` | Wall Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`grad_mag`** (dense) | `16.738` | `1.439` / **`3.517`** | `25.3%` / `41.3%` / `1.094` | `1.379` / **`3.485`** | `27.7%` / `44.1%` / `1.091` | `0.938` | `2.625` | `398.7 s` |
+| **`official_7gpu_neural`** | `16.308` | **`1.365`** / `4.025` | `30.5%` / `47.7%` / `1.067` | **`1.322`** / `3.947` | `32.1%` / `49.6%` / `1.064` | `0.778` | `3.770` | `478.5 s` |
+| **`merged_50_50`** (Official+`curlwind`) | `16.313` | `1.390` / `4.670` | **`32.2%`** / **`49.9%`** / **`1.059`** | `1.348` / `4.542` | **`33.6%`** / **`51.5%`** / **`1.055`** | `0.842` | `3.844` | `472.1 s` |
+| **`curlwind v0.5.1`** (CPU-only store) | `16.332` | `1.406` / `4.362` | `28.9%` / `47.7%` / `1.064` | `1.382` / `4.306` | `29.9%` / `48.8%` / `1.061` | **`0.774`** | `2.961` | `470.0 s` |
+
+**Honest takeaways (no cherry-picking)**:
+- **`official_7gpu_neural`** achieves the lowest raw MAE (`1.365` / `1.322` wraps).
+- **`merged_50_50`** achieves the **highest exact integer accuracy (`32.2%` / `33.6%`)**, **highest `±1` accuracy (`49.9%` / `51.5%`)**, and **tightest median scale ratio (`1.059` / `1.055`)**, while carrying a slightly heavier P95 tail (`4.670` / `4.542`).
+- **`grad_mag`** maintains the tightest P95 tail (`3.517` / `3.485`) via uniform voxel sampling, but trails all three `winding_model` stores on exact % (`25.3%` / `27.7%`), `±1` (`41.3%` / `44.1%`), and scale ratio (`1.094` / `1.091`).
+- **Zero-training CPU `curlwind v0.5.1`** lands within **`0.04–0.06` wraps MAE** of the `77.8 GPU-hr` 7-GPU neural model, ties it on `r≤1550` `±1` (`47.7%`), outperforms `grad_mag` on `r≤1550` MAE / exact % / `±1` / scale ratio, and reaches the lowest `shell_outer_error_mean` (`0.774 vx`) and `sym_dir` (`2.961`) among the `winding_model` runs.
+- **Why `dr_final` stays near `16.3–16.7` while MAE reaches `1.32–1.44` (`ratio = 1.055–1.091`)**: under `outer_shell` guidance (`shell_outer_error_mean` drops from `672.9 → 0.77–0.94 vx`), the 2-stage diffeomorphic flow field and gap expander absorb the radial stretch from `16.0` to `~26.3 vx` even at `lr=3e-5` before the scalar `dr_per_winding` moves far.
+- **Scope caveats**: Single seed (`seed=0`), `10,000 / 30,000` default training steps, and zero-patch / zero-PCL / zero-fiber / zero-track setup (isolating the dense winding-supervision term + `outer_shell` + `normals`). Reproduce with [`scripts/setup_villa_wsl2.sh`](scripts/setup_villa_wsl2.sh) and [`benchmarks/run_fit_spiral_wsl2.py`](benchmarks/run_fit_spiral_wsl2.py).
+
+![Unmodified Official fit_spiral.py CLI End-to-End](docs/figures/fig9_fit_spiral_cli_e2e.png)
+
+---
+
 ## What's New in v0.5.1 (Confound-Controlled Comparisons, Hardened `CW`/`ACW`, 3-Seed `LazyMomentAdamW` RK4)
 
 `v0.5.1` replaces `v0.5.0`'s initial single-seed/unmatched-density headline comparisons with **fair, confound-controlled, reproducible evaluations** and hardens blind `spiral_outward_sense` against correlated-ring and off-center false positives:
@@ -47,7 +77,7 @@ Uses unmodified `LazyMomentAdamW`, **exact `fit_spiral.py` L2469–2503 5 `param
 ### 3. Honest Limitations & Scope Notes (`v0.5.1`)
 
 - **Convergence horizon**: At `2,000` steps (vs `villa`'s `30,000`-step production budget), **none** of the 4 conditions have fully converged to `dr = 26.33` (`dr_final = 16.41–18.11`, `MAE = 3.88–9.70` wraps). These results measure **cold-start convergence speed & store complementarity**, not final converged accuracy surpassing the 7-GPU neural model.
-- **No direct C++ `fit_spiral.py` run yet**: Benchmarks drive unmodified `SpiralAndTransform`, `LazyMomentAdamW`, `iter_lasagna_losses`, `get_winding_inference_losses`, and `WindingInferenceStore` directly in PyTorch CUDA (`FIT_SPIRAL_TRITON=0`), but have not yet executed the full `fit_spiral.py` entrypoint with compiled C++ `vc_object_store`.
+- **Direct C++ `fit_spiral.py` run (resolved in `v0.6.0`)**: Originally in `v0.5.1`, benchmarks drove `SpiralAndTransform`, `LazyMomentAdamW`, and `WindingInferenceStore` directly with `FIT_SPIRAL_TRITON=0`. `v0.6.0` above executes the unmodified `fit_spiral.py` CLI end-to-end in WSL2 Ubuntu with compiled C++ `vc_object_store` + `vc_reader` + `vc_spiral` and native Linux Triton `3.6.0`.
 - **`PHerc0211` blind zero-patch RK4 + `ink_9um` (moved from headline)**: In the `v0.5.0` blind zero-patch 800-step test (`dr_init=14.0`, no official neural store exists), `curlwind` reduced `crop1711` single-sheet spread (`σ: 6.049 → 4.154`), but **neither** blind fit landed on the exact papyrus wrap (`mesh_MAE = 147–154 vx`, `ink_9um r = 0.026–0.099` vs `crop1711` mesh gate `r = 0.757`). Global radial-crush phase requires patch anchors in full `villa` runs.
 - **Blind `spiral_outward_sense` coverage**: Hardened `v0.5.1` eliminates false positives (0/5) by abstaining (`UNKNOWN`) on heavily crushed regions (`PHercParis4`, `PHerc0139_R2`, `PHerc0332`) and off-center pyramid axes (`PHerc1667`). Only cleaner circular scrolls (`PHerc0211`: `CW`, `z=19.3`, `93.1%`) return a confident call.
 
@@ -183,7 +213,7 @@ All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/resu
 
 ```bash
 pip install -e ".[dev]"
-pytest -v                       # 19 CPU tests (+2 CUDA GPU tests when torch+CUDA is installed)
+pytest -v                       # 28 CPU tests (+3 CUDA/villa tests when torch+CUDA & villa modules are present)
 
 # End-to-end constant-memory streaming extraction -> verified multi-shard v1 store + VC3D v1 pcls.json + same_winding_pairs.npz
 curlwind extract \
@@ -214,7 +244,7 @@ Drop directly into `ScrollPrize/villa/spiral-fitting/fit_spiral.py`:
 - **Severe `m7` sheet mergers in `PHerc0139 R1`**: Under the true official umbilicus window (`14,490` raw pairs), `curlwind v0.4.0` lifts exact Δw from `48.38%` → `64.59%` and cuts `off-by-1+` from `45.71%` → `30.26%`, but tight `4–6 vx` mergers that fuse two wraps into a single peak with no interior CT trough remain an irreducible detection bottleneck without retraining `m7` (tightening the CT ghost guard globally was tested and hurt `R1` exact Δw by `-5.5` to `-8.9` pts).
 - **CT ghost-sheet guard precision vs recall on clean regions**: On `PHerc0139 R2`, the guard lowers combined flag precision (`4.86%`) because bright non-recto debris/lumen ridges trigger extra splits; on CPU L-BFGS-B downstream fit `spacing_gate_1d_plus_raw_same` edges `curlwind_full` by `0.0052` wraps (`0.2603` vs `0.2655`), whereas on PyTorch CUDA Adam `curlwind` reaches **`0.1410`** (`all_pairs`) / **`0.1770`** (`villa_split`). Pass `enable_ct_ghost_guard=False` if clean-region recall is preferred over `off-by-1+` suppression.
 - **1,024-slice GPU fit accuracy (`0.5409` MAE)**: Adding tile-bridged dense `Δw=0` pairs slashed the 15-shard 9.59 mm fit MAE from `0.7666` → **`0.5409`** (`w50` `38.0% → 52.7%`). Further gains on the tall slab are bounded by the embedded `R1` compressed-merger band (`z≈5152..5216`, `0.3990` MAE alone) and coarse `17×24×18` surrogate grid budget.
-- **PyTorch CUDA validator vs upstream Triton `villa/fit_spiral.py`**: All **5/5** stores load unmodified in official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore` (`cuda`, `verify=True`), and `curlwind.gpu_fit` validates both `all_pairs` and official `villa_split` (`[3, 15]` + `Δw=1`, `huber_delta=0.5`) on RTX 4060 CUDA; the full Linux-only Triton `fit_spiral.py` loop was not executed on Windows.
+- **End-to-end `fit_spiral.py` coverage**: All **5/5** `v0.4.0` stores load unmodified in official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore` (`cuda`, `verify=True`), and `v0.6.0` additionally executes the unmodified `fit_spiral.py` CLI with compiled C++ `vc_object_store` + `vc_reader` + `vc_spiral` and native Linux Triton `3.6.0` inside WSL2 Ubuntu (1 seed, `10,000 / 30,000` steps, zero patches/PCLs/fibers/tracks; multi-seed `30,000`-step runs with verified patches remain future work).
 
 ## License
 
