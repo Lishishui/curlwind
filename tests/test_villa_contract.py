@@ -127,7 +127,7 @@ def test_vc3d_point_collections_export(tmp_path: Path) -> None:
     assert all("wind_a" in p for p in rel_col["points"].values())
     same_col = doc["collections"]["3"]
     assert same_col["metadata"]["constraint_type"] == "same_winding"
-    assert all("wind_a" not in p for p in same_col["points"].values())
+    assert all(p.get("wind_a") is None for p in same_col["points"].values())
 
 
 def test_multi_shard_export_and_verify(tmp_path: Path) -> None:

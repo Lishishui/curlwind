@@ -758,38 +758,43 @@ def fig6_streaming_1024_gpu(res: dict) -> None:
     # Panel (c): RTX 4060 PyTorch GPU spiral-fitting MAE across all 4 native v1 stores
     ax = axes[2]
     keys = [
-        ("pherc0139_r2_pinch", "PHerc0139\nR2 pinch", "store_plus_same_winding"),
-        ("pherc0139_r1_compressed", "PHerc0139\nR1 comp.", "store_plus_same_winding"),
-        ("pherc1667_lasagna", "PHerc1667\nlasagna", "store_plus_same_winding"),
-        ("pherc0139_1024sl_streaming", "PHerc0139\n1,024 sl", "store_plus_pcls_same_winding"),
+        ("pherc0139_r2_pinch", "PHerc0139\nR2 pinch", "store_plus_same_winding", "villa_split_plus_same_winding"),
+        ("pherc0139_r1_compressed", "PHerc0139\nR1 comp.", "store_plus_same_winding", "villa_split_plus_same_winding"),
+        ("pherc1667_lasagna", "PHerc1667\nlasagna", "store_plus_same_winding", "villa_split_plus_same_winding"),
+        ("pherc0139_1024sl_streaming", "PHerc0139\n1,024 sl", "store_plus_dense_same_winding", "villa_split_plus_dense_same_winding"),
     ]
-    labels, rad_vals, full_vals = [], [], []
-    for k, lbl, full_k in keys:
+    labels, rad_vals, full_vals, vs_vals = [], [], [], []
+    for k, lbl, full_k, vs_k in keys:
         if k in gpu:
             labels.append(lbl)
             rad_vals.append(gpu[k]["radial_only_store"]["mae_wraps"])
             full_vals.append(gpu[k][full_k]["mae_wraps"])
+            vs_vals.append(gpu[k].get(vs_k, gpu[k][full_k])["mae_wraps"])
     x = np.arange(len(labels))
-    w = 0.36
-    b1 = ax.bar(x - w / 2, rad_vals, width=w, color=C_RAW, edgecolor="#111827", lw=0.5, label="v1 store (radial only)")
-    b2 = ax.bar(x + w / 2, full_vals, width=w, color=C_CW, edgecolor="#111827", lw=0.5, label="v1 store + Δw=0 chains")
+    w = 0.26
+    b1 = ax.bar(x - w, rad_vals, width=w, color=C_RAW, edgecolor="#111827", lw=0.5, label="v1 store (radial only)")
+    b2 = ax.bar(x, full_vals, width=w, color=C_CW, edgecolor="#111827", lw=0.5, label="all_pairs + dense Δw=0")
+    b3 = ax.bar(x + w, vs_vals, width=w, color=C_GT, edgecolor="#111827", lw=0.5, label="villa [3,15]+Δ1 + Δw=0")
     for bar in b1:
         h = bar.get_height()
-        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=7.0)
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=6.6)
     for bar in b2:
         h = bar.get_height()
-        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=7.4, fontweight="bold")
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
+    for bar in b3:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=6.6, fontweight="bold")
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=8.4)
     ax.set_ylabel("Held-out GT MAE (wraps) ↓")
     dev_lbl = gpu[keys[0][0]]["radial_only_store"]["gpu_name"] if keys[0][0] in gpu else "GPU"
     ax.set_title(f"(c) Native v1 Store → PyTorch Huber Fit\n({dev_lbl})")
-    ax.set_ylim(0, max(rad_vals + full_vals) * 1.25)
-    ax.legend(loc="upper right", frameon=True, facecolor="white")
+    ax.set_ylim(0, max(rad_vals + full_vals + vs_vals) * 1.28)
+    ax.legend(loc="upper right", fontsize=7.1, frameon=True, facecolor="white")
 
     fig.suptitle(
-        "curlwind v0.3.0 — 1,024-Slice Multi-Shard Streaming & Real RTX 4060 PyTorch spiral-fitting Validation",
-        fontsize=12.0, fontweight="bold",
+        "curlwind v0.4.0 — 1,024-Slice Multi-Shard Streaming, Dense Δw=0 Chains & RTX 4060 PyTorch spiral-fitting",
+        fontsize=11.8, fontweight="bold",
     )
     fig.savefig(FIG_DIR / "fig6_streaming_1024_gpu.png")
     plt.close(fig)

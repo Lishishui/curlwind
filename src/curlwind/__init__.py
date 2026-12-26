@@ -1,6 +1,6 @@
 """curlwind: Topological loop-closure relative-winding constraint generator."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .detector import (
     CrossingVolume,
@@ -13,6 +13,7 @@ from .export_villa import (
     FORMAT_VERSION,
     export_vc3d_point_collections,
     export_winding_inference_crossings,
+    validate_vc3d_point_collections,
     verify_winding_inference_store,
 )
 from .io_s3 import (
@@ -58,6 +59,7 @@ __all__ = [
     "extract_streaming",
     "export_winding_inference_crossings",
     "verify_winding_inference_store",
+    "validate_vc3d_point_collections",
     "export_vc3d_point_collections",
     "fit_winding_field",
     "evaluate_winding_field",

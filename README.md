@@ -2,23 +2,24 @@
 
 **Scale-invariant discrete Burgers-vector loop-closure generator for Vesuvius Challenge `spiral-fitting` relative-winding constraints.**
 
-`curlwind` targets **Vesuvius Challenge 2026 Open Problem #4** (*Automated Winding Constraints for `spiral-fitting`*). It runs **zero-training, CPU-only, constant-memory streaming** across three input modalities (`ct+m7`, `ct+lasagna`, and `ct-only`), using **100% blind scroll centerlines** (official S3 umbilicus + affine `transform.json`, or coarse `L5` CT pyramid mask centroids when no umbilicus is published). It exports **byte-for-byte native `winding_inference_crossings` v1** stores (single- or multi-shard) validated end-to-end on a real **RTX 4060 PyTorch CUDA** `spiral-fitting` Huber optimizer (`curlwind.gpu_fit`), plus VC3D point-collection JSON.
+`curlwind` targets **Vesuvius Challenge 2026 Open Problem #4** (*Automated Winding Constraints for `spiral-fitting`*). It runs **zero-training, CPU-only, constant-memory streaming** across three input modalities (`ct+m7`, `ct+lasagna`, and `ct-only`), using **100% blind scroll centerlines** (official S3 umbilicus + affine `transform.json`, or coarse `L5` CT pyramid mask centroids when no umbilicus is published). It exports **byte-for-byte native `winding_inference_crossings` v1** stores (verified unmodified by `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore`), **VC3D `PointCollections.cpp` v1 JSON** (`vc_pointcollections_json_version: "1"` + RFC-4122 UUIDs), and **tile-bridged dense `Δw=0` same-winding pairs** (`same_winding_pairs.npz`), validated on a real **RTX 4060 PyTorch CUDA** optimizer in both `all_pairs` and official `villa_split` (`[3, 15]` + `Δw=1`, `huber_delta=0.5`) modes.
 
 ---
 
-## What's New in v0.3.0
+## What's New in v0.4.0 (Official Compliance, Bugfixes & Dense Streaming `Δw=0`)
 
-| Upgrade | Measured Real-Scroll Impact (`v0.2.0` → `v0.3.0`) |
+| Upgrade / Bugfix | Measured Real-Scroll & Compliance Impact (`v0.3.0` → `v0.4.0`) |
 | :--- | :--- |
-| **Constant-memory 1,024-slice streaming** (`streaming.py`) | Overlapping Z-tile streaming (`tile_z=32, overlap=4`, exact core ownership) processes **`1,024` slices (`9.59 mm`, `23,296` polar rays)** on `PHerc0139` into **`15` verified v1 shards** (`57,058` certified rays, `255,134` crossings, **`95.29%` zero-curl**) at **`463.3 MiB` Peak RSS** (`259.6–338.1 MiB` per-tile working set, `436.0 rays/s`). |
-| **Decoupled tangential Δw=0 chains + modality-aware NMS** (`detector.py`, `topology.py`) | Decoupled tangential `Δw=0` chains from radial `has_ct_ghost` flags (gated only on Burgers loop defects & edge topology) and tuned `min_sep_frac` by modality (`0.40` `ct+m7` / `0.55` `ct+lasagna`, `ct-only`). Lifted **`PHerc0139 R1`** exact Δw **`61.51%` → `64.71%`** (+3.20 pts, off-by-1+ **`32.67%` → `30.14%`**, CPU fit MAE **`0.4173` → `0.4024`**, #1 overall), **`PHerc0139 R2`** exact Δw **`96.71%` → `96.92%`** (off-by-1+ **`0.51%` → `0.44%`**), and **`PHerc0211` blind agreement** **`95.69%` → `95.88%`** (`12,554` shared pairs, `ct+m7` `100.0%` zero-curl) with **zero regression** on `PHerc1667` (`99.08%`). |
-| **RTX 4060 PyTorch CUDA `spiral-fitting` validation** (`gpu_fit.py`) | Loads native single- & multi-shard `winding_inference_crossings` v1 stores directly via `VerifiedCrossingStore(..., verify=True)` (`SHA-256` + canonical fingerprint + outward `ray_orientation`) and optimizes exact Huber (`δ = 0.25`) + smoothness + monotonicity on CUDA: **`PHerc0139 R2` MAE `0.1410` (`w50 = 97.9%`)**, **`PHerc0139 R1` MAE `0.4024` (`w50 = 64.2%`)**, **`PHerc1667 L2` MAE `0.1549` (`w50 = 94.9%`)**, and **15-shard 1,024-slice store** verified end-to-end (`7.45 s`, `117.2 MiB VRAM`). |
+| **VC3D `PointCollections.cpp` v1 schema fix + validator** (`export_villa.py`) | Added required `"vc_pointcollections_json_version": "1"`, RFC-4122 collection UUIDs, `color`, `creation_time`, and explicit `"wind_a": null` on same-winding points + `validate_vc3d_point_collections()` (previously VC3D `loadFromJSON()` rejected missing version). |
+| **Official `ScrollPrize/villa` verification & dual-sampler mode** (`export_villa.py`, `gpu_fit.py`) | All **5/5** exported stores load unmodified into official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore(..., "cuda", verify=True)`! Added `num_eligible_delta3_rays` reporting and `loss_mode="villa_split"` (`sample_relative(3, 15)` + `sample_adjacent()`, `huber_delta=0.5`). |
+| **Tile-0 starvation fix + dense streaming `Δw=0` pairs** (`streaming.py`, `topology.py`) | Replaced Tile-0 greedy track collection with round-robin sampling across all tiles and streamed core-owned tile-bridged `Δw=0` pairs (`z_core_range`) to `same_winding_pairs.npz` (`1,239,396` raw → `500,000` saved on `1,024sl`). Slashed **`PHerc0139 1,024sl` 15-shard GPU fit MAE `0.7666 → 0.5472` (`all_pairs`) / `0.5409` (`villa_split`, `-29.4%`!)** and lifted **`w50` `38.0% → 52.7%`**, while staying at **`496.3 MiB` Peak RSS** (`588.3 rays/s`). |
+| **Exact cylindrical arc slope & full-circle wrap fix** (`polar.py`, `topology.py`, `cli.py`) | Fixed `(1/r) ∂f/∂θ` arc derivative in `estimate_local_slopes` (removing `r/r_mid` radial bias), fixed full-circle `theta_wraps=True` chaining across `Nt - 1 -> 0` in `build_same_winding_pairs`, and fixed CLI streaming short-circuit + modality-aware `lasagna_cos_sign` guide selection. Lifted `PHerc1667` exact Δw **`99.08% → 99.11%`** and `PHerc0332` throughput **`417.2 → 628.6 rays/s`**. |
 
 ---
 
 ## Core Idea: Discrete Winding Curl + CT Ghost-Sheet Guard
 
-1. **Multi-cue polar extraction**: Resamples CT plus optional `m7` surface probability or `lasagna` v2 (`cos`, `grad_mag`, `nx`, `ny`) around a blind centerline, estimates local tangent slopes via isotropic coherence-weighted TLS minor eigenvectors (blended with `lasagna` normals when present), and extracts sub-voxel parabolic sheet crossings with modality-aware minimum separation (`0.40 × d_rad` for `ct+m7`, `0.55 × d_rad` for `ct+lasagna`/`ct-only`).
+1. **Multi-cue polar extraction**: Resamples CT plus optional `m7` surface probability or `lasagna` v2 (`cos`, `grad_mag`, `nx`, `ny`) around a blind centerline, estimates local tangent slopes via isotropic coherence-weighted TLS minor eigenvectors using exact `(1/r) ∂f/∂θ` arc derivatives (blended with `lasagna` normals when present), and extracts sub-voxel parabolic sheet crossings with modality-aware minimum separation (`0.40 × d_rad` for `ct+m7`, `0.55 × d_rad` for `ct+lasagna`/`ct-only`).
 2. **Order-preserving monotone DP tangential matching**: Matches crossings across adjacent $\theta$ and $z$ rays via exact 1D Needleman–Wunsch alignment with midpoint-slope prediction and ridge-bridge continuity checks.
 3. **1-step, multi-step, and 3D corner Burgers vectors**: For every elementary radial edge $e = (z, \theta, k \to k+1)$, follows matched chains along $\pm\theta$ ($W_\theta=3$) and $\pm z$ ($W_z=2$). Whenever both chains land at $(j_1, j_2)$:
    $$B = (j_2 - j_1) - 1$$
@@ -30,7 +31,7 @@
 
 ---
 
-## Real-Scroll Benchmarks (v0.3.0 — 100% Blind Centerlines Across All 4 Scrolls)
+## Real-Scroll Benchmarks (v0.4.0 — 100% Blind Centerlines Across All 4 Scrolls)
 
 All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/results.json) (`τ = 0.75` for `ct+m7`/`ct+lasagna`, `τ = 0.65` for `ct-only`). **Zero ground-truth meshes are read during inference or centerline estimation on any scroll.**
 
@@ -38,39 +39,39 @@ All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/resu
 
 | Region (Modality, Blind Centerline) | Method | Pairs | Exact Int Δw % ↑ | \|err\| < 0.5 % ↑ | Off-by-1+ % ↓ | MAE (wraps) ↓ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **PHerc0139 R2 pinch** (`ct+m7`, official affine umb) | `raw_1d_peaks` | 24,610 | 95.07% | 94.25% | 1.89% | 0.1832 |
-| | `spacing_gate_1d` | 11,975 | 96.12% | 96.69% | 0.73% | 0.1408 |
-| | `topology_only` (no CT ghost) | 23,636 | 96.15% | 95.42% | 0.83% | 0.1710 |
-| | `drop_whole_ray` | 525 | 97.71% | 95.62% | 0.57% | 0.1822 |
-| | **`curlwind v0.3.0`** | **14,678** | **96.92%** | **96.98%** | **0.44%** | **0.1516** |
-| **PHerc0139 R2 pinch** (`ct-only`, official affine umb) | `raw_1d_peaks` | 29,512 | 53.93% | 57.64% | 23.97% | 0.5094 |
-| | **`curlwind v0.3.0`** | **8,598** | **64.13%** | **67.73%** | **15.18%** | **0.4073** |
+| **PHerc0139 R2 pinch** (`ct+m7`, official affine umb) | `raw_1d_peaks` | 24,615 | 95.07% | 94.26% | 1.90% | 0.1832 |
+| | `spacing_gate_1d` | 12,056 | 96.05% | 96.62% | 0.75% | 0.1413 |
+| | `topology_only` (no CT ghost) | 23,641 | 96.15% | 95.43% | 0.83% | 0.1710 |
+| | `drop_whole_ray` | 525 | 97.71% | 95.81% | 0.57% | 0.1827 |
+| | **`curlwind v0.4.0`** | **14,720** | **96.92%** | **97.00%** | **0.44%** | **0.1517** |
+| **PHerc0139 R2 pinch** (`ct-only`, official affine umb) | `raw_1d_peaks` | 29,411 | 54.18% | 57.94% | 23.76% | 0.5068 |
+| | **`curlwind v0.4.0`** | **8,664** | **63.83%** | **67.45%** | **15.48%** | **0.4095** |
 | **PHerc0139 R1 comp.** (`ct+m7`, official affine umb) | `raw_1d_peaks` | 14,490 | 48.38% | 45.65% | 45.71% | 0.6215 |
-| | `spacing_gate_1d` | 9,341 | 56.26% | 52.68% | 37.93% | 0.5546 |
-| | `topology_only` (no CT ghost) | 13,156 | 49.13% | 46.37% | 44.52% | 0.6134 |
-| | `drop_whole_ray` | 621 | 47.91% | 44.44% | 47.34% | 0.6643 |
-| | **`curlwind v0.3.0`** | **8,385** | **64.71%** | **62.15%** | **30.14%** | **0.4734** |
-| **PHerc0139 R1 comp.** (`ct-only`, official affine umb) | `raw_1d_peaks` | 14,469 | 62.71% | 62.71% | 21.86% | 0.4727 |
-| | `spacing_gate_1d` | 10,453 | 64.15% | 64.20% | 21.32% | 0.4566 |
-| | `topology_only` | 5,473 | 74.92% | 74.95% | 12.13% | 0.3586 |
-| | **`curlwind v0.3.0`** | **5,029** | **75.51%** | **75.62%** | **12.01%** | **0.3540** |
-| **PHerc1667 L2** (`ct+lasagna`, 0 `m7`, blind `L5` CT umb) | `grad_mag_integral` (legacy) | 23,806 | — | 26.26% | 59.01% | 1.1566 |
-| | `raw_1d_peaks` | 23,806 | 90.09% | 89.92% | 8.82% | 0.2003 |
-| | `spacing_gate_1d` | 6,965 | 98.45% | 98.16% | 1.02% | 0.1230 |
-| | `topology_only` (no CT ghost) | 17,874 | 98.68% | 98.57% | 1.01% | 0.1229 |
-| | `drop_whole_ray` | 6,786 | 99.38% | 99.32% | 0.59% | 0.1149 |
-| | **`curlwind v0.3.0`** | **15,004** | **99.08%** | **98.97%** | **0.71%** | **0.1204** |
+| | `spacing_gate_1d` | 9,341 | 56.19% | 52.63% | 37.99% | 0.5551 |
+| | `topology_only` (no CT ghost) | 13,156 | 49.13% | 46.37% | 44.51% | 0.6134 |
+| | `drop_whole_ray` | 621 | 47.91% | 44.44% | 47.34% | 0.6642 |
+| | **`curlwind v0.4.0`** | **8,404** | **64.59%** | **62.07%** | **30.26%** | **0.4742** |
+| **PHerc0139 R1 comp.** (`ct-only`, official affine umb) | `raw_1d_peaks` | 14,471 | 62.73% | 62.76% | 21.85% | 0.4723 |
+| | `spacing_gate_1d` | 10,438 | 64.23% | 64.21% | 21.36% | 0.4564 |
+| | `topology_only` | 5,464 | 74.81% | 74.98% | 12.19% | 0.3586 |
+| | **`curlwind v0.4.0`** | **5,027** | **75.37%** | **75.55%** | **12.04%** | **0.3546** |
+| **PHerc1667 L2** (`ct+lasagna`, 0 `m7`, blind `L5` CT umb) | `grad_mag_integral` (legacy) | 23,797 | — | 26.25% | 59.02% | 1.1571 |
+| | `raw_1d_peaks` | 23,797 | 90.04% | 89.87% | 8.88% | 0.2007 |
+| | `spacing_gate_1d` | 6,957 | 98.47% | 98.17% | 1.01% | 0.1229 |
+| | `topology_only` (no CT ghost) | 17,833 | 98.67% | 98.56% | 1.01% | 0.1229 |
+| | `drop_whole_ray` | 6,722 | 99.37% | 99.32% | 0.60% | 0.1149 |
+| | **`curlwind v0.4.0`** | **14,949** | **99.11%** | **99.00%** | **0.68%** | **0.1201** |
 
 ### 2. Blind Defect Detection (No Ground Truth)
 
-| Region | Bad-Edge Rate | 1D Spacing AUROC | Pure Burgers AUROC | `curlwind v0.3.0` AUROC | Combined Flag Precision / Recall |
+| Region | Bad-Edge Rate | 1D Spacing AUROC | Pure Burgers AUROC | `curlwind v0.4.0` AUROC | Combined Flag Precision / Recall |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `PHerc0139 R2 pinch` (`ct+m7`) | 3.25% | 0.4204 | **0.6529** | 0.5035 | 4.83% / 25.27%* |
-| `PHerc0139 R1 comp.` (`ct+m7`) | 30.75% | 0.5365 | 0.5079 | **0.6759** | **67.68%** / 47.17% |
-| `PHerc0139 R1 comp.` (`ct-only`) | 27.50% | 0.5180 | **0.6350** | 0.6328 | 45.47% / 39.00% |
-| `PHerc1667 L2` (`ct+lasagna`) | 4.84% | 0.7648 | 0.8606 | **0.8771** | 29.62% / **58.01%** |
+| `PHerc0139 R2 pinch` (`ct+m7`) | 3.24% | 0.4222 | **0.6516** | 0.5044 | 4.86% / 25.36%* |
+| `PHerc0139 R1 comp.` (`ct+m7`) | 30.76% | 0.5358 | 0.5079 | **0.6774** | **67.85%** / 47.17% |
+| `PHerc0139 R1 comp.` (`ct-only`) | 27.28% | 0.5155 | **0.6331** | 0.6309 | 45.00% / 38.58% |
+| `PHerc1667 L2` (`ct+lasagna`) | 4.87% | 0.7673 | 0.8597 | **0.8767** | 29.76% / **58.28%** |
 
-*\*Note: `CT ghost-sheet guard` is deliberately conservative on dense regions — on `R2` it flags extra bright inter-wrap CT ridges (lowering combined flag precision to `4.83%`), trading coverage to cut `off-by-1+` to `0.44%`. Pass `enable_ct_ghost_guard=False` when maximum recall on clean regions is preferred.*
+*\*Note: `CT ghost-sheet guard` is deliberately conservative on dense regions — on `R2` it flags extra bright inter-wrap CT ridges (lowering combined flag precision to `4.86%`), trading coverage to cut `off-by-1+` to `0.44%`. Pass `enable_ct_ghost_guard=False` when maximum recall on clean regions is preferred.*
 
 ![PHerc0139 Quantitative Ablations](docs/figures/fig2_pherc0139_benchmarks.png)
 
@@ -80,25 +81,25 @@ All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/resu
 
 | Region | Method | MAE (wraps) ↓ | \|err\| ≤ 0.25 ↑ | \|err\| ≤ 0.50 ↑ |
 | :--- | :--- | ---: | ---: | ---: |
-| **PHerc0139 R2 pinch** | `raw_1d_radial_only` | 0.8570 | 19.8% | 37.6% |
-| | `raw_1d_plus_raw_same` | 0.3450 | 47.7% | 74.2% |
-| | `spacing_gate_1d_plus_raw_same` | **0.2592** | 55.0% | **88.0%** |
-| | `curlwind_full` | 0.2699 | **56.0%** | 84.7% |
+| **PHerc0139 R2 pinch** | `raw_1d_radial_only` | 0.8613 | 19.8% | 37.6% |
+| | `raw_1d_plus_raw_same` | 0.3448 | 47.7% | 74.3% |
+| | `spacing_gate_1d_plus_raw_same` | **0.2603** | 55.6% | **87.5%** |
+| | `curlwind_full` | 0.2655 | **55.7%** | 85.3% |
 | **PHerc0139 R1 comp.** | `raw_1d_radial_only` | 0.8491 | 18.1% | 36.4% |
-| | `raw_1d_plus_raw_same` | 0.4335 | 25.9% | 59.2% |
-| | `spacing_gate_1d_plus_raw_same` | 0.4207 | 25.5% | 60.5% |
-| | **`curlwind_full`** | **0.4024** | **27.4%** | **64.3%** |
-| **PHerc1667 L2 (`ct+lasagna`)** | `raw_1d_radial_only` | 1.3026 | 9.7% | 21.9% |
-| | `raw_1d_plus_raw_same` | 0.1593 | 79.4% | **95.0%** |
-| | `spacing_gate_1d_plus_raw_same` | 0.3098 | 41.7% | 85.6% |
-| | **`curlwind_full`** | **0.1554** | **80.9%** | 94.9% |
+| | `raw_1d_plus_raw_same` | 0.4346 | 24.1% | 59.3% |
+| | `spacing_gate_1d_plus_raw_same` | 0.4320 | 24.2% | 58.8% |
+| | **`curlwind_full`** | **0.4097** | **26.4%** | **63.3%** |
+| **PHerc1667 L2 (`ct+lasagna`)** | `raw_1d_radial_only` | 1.2803 | 9.6% | 21.8% |
+| | `raw_1d_plus_raw_same` | 0.1595 | 79.4% | **95.0%** |
+| | `spacing_gate_1d_plus_raw_same` | 0.3197 | 39.4% | 83.7% |
+| | **`curlwind_full`** | **0.1553** | **80.9%** | **95.0%** |
 
 ![Downstream Global Winding-Field Fit](docs/figures/fig4_downstream_winding_fit.png)
 
 ### 4. Cross-Scroll Generalization (`PHerc0211` & Blind `PHerc0332`)
 
-- **`PHerc0211` (First Letters, 9.362 µm, 3 modalities on the same slab)**: zero-curl edge rate = **`100.0%`** (`ct+m7`, `5,702` crossings), **`97.49%`** (`ct+lasagna`, `6,238` crossings), **`73.17%`** (`ct-only`, `5,579` crossings). Blind cross-modality agreement reached **`95.88%`** (`12,554` shared pairs, up from `79.99%` in `v0.1.0` and `95.69%` in `v0.2.0`).
-- **`PHerc0332` (2.399 µm L2, unannotated blind scroll, `ct+m7`)**: `3,474` certified rays, `13,933` crossings, **`89.12%` zero-curl**, **`417.2 rays/s`** on CPU, native `winding_inference_crossings` v1 store verified (`valid: True`, `num_inward_rays: 0`).
+- **`PHerc0211` (First Letters, 9.362 µm, 3 modalities on the same slab)**: zero-curl edge rate = **`100.0%`** (`ct+m7`, `5,705` crossings), **`97.49%`** (`ct+lasagna`, `6,245` crossings), **`73.25%`** (`ct-only`, `5,599` crossings). Blind cross-modality agreement reached **`95.87%`** (`12,058 / 12,578` shared pairs).
+- **`PHerc0332` (2.399 µm L2, unannotated blind scroll, `ct+m7`)**: `3,470` certified rays (`1,657` eligible for official `delta>=3`), `13,893` crossings, **`89.11%` zero-curl**, **`628.6 rays/s`** on CPU, verified unmodified by official `villa/spiral-fitting/winding_supervision.py::WindingInferenceStore`.
 
 ![Cross-Scroll Generalization: PHerc0211 & PHerc0332](docs/figures/fig5_generalization_pherc0211_0332.png)
 
@@ -106,24 +107,22 @@ All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/resu
 
 **`PHerc0139` 1,024-Slice Streaming (`z = 4400..5424`, `dz = 4`, `9.59 mm` tall, 100%-blind official affine umbilicus)**
 
-| Tiles | Shards | Polar Rays | Certified Rays | Crossings | Zero-Curl | Wall Time (`io` / `solve`) | Throughput | Peak RSS | Tile Working Set | Exact Δw (`152,505` pairs) | Store Check |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| 11 | 15 | 23,296 | **57,058** | **255,134** | **95.29%** | `58.30 s` (`1.68 s` / `53.43 s`) | `436.0 rays/s` | **`463.3 MiB`** | `259.6–338.1 MiB` | **`77.89%`** (`w50`: `78.61%`, `off-by-1+`: `14.82%`, `MAE`: `0.3237`) | `valid=true`, `0` inward |
+| Tiles | Shards | Certified Rays (`delta>=3`) | Crossings | Dense `Δw=0` Pairs (raw / saved) | Zero-Curl | Wall (`io` / `solve`) | Throughput | Peak RSS (Tile WS) | Exact Δw (`152,565` pairs) | Official Checks |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| 11 | 15 | **57,078** (`29,241`, `51.23%`) | **255,133** | `1,239,396` / `500,000` | **95.28%** | `43.19 s` (`1.02 s` / `39.60 s`) | **`588.3 rays/s`** | **`496.3 MiB`** (`267.0–374.2 MiB`) | **`77.90%`** (`w50`: `78.62%`, `off-by-1+`: `14.82%`, `MAE`: `0.3237`) | `WindingInferenceStore` OK; `pcls.json` v1 `valid=true` |
 
-*Span accuracy across the full 9.59 mm slab (`152,505` GT pairs over `w025–w030`): span 1 = `88.05%`, span 2 = `71.98%`, span 3 = `63.56%`, span 4 = `69.68%`, span 5 = `98.30%`.*
+*Span accuracy across the full 9.59 mm slab (`152,565` GT pairs over `w025–w030`): span 1 = `88.06%`, span 2 = `71.99%`, span 3 = `63.57%`, span 4 = `69.70%`, span 5 = `98.34%`.*
 
-**RTX 4060 Laptop GPU — Native `winding_inference_crossings` v1 Store → PyTorch Huber Fit (`curlwind.gpu_fit`, `δ = 0.25`)**
+**RTX 4060 Laptop GPU — Native `winding_inference_crossings` v1 Store → PyTorch Huber Fit (`curlwind.gpu_fit`)**
 
-| Store (`VerifiedCrossingStore`, `verify=True`) | Shards | Rel / Same Pairs | Radial-Only MAE | With `Δw=0` MAE ↓ | \|err\| ≤ 0.25 ↑ | \|err\| ≤ 0.50 ↑ | Fit Time | Peak VRAM |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pherc0139_r2_pinch` | 1 | 42,538 / 97,177 | 0.8770 | **`0.1410`** | **80.2%** | **97.9%** | `5.50 s` | `40.57 MiB` |
-| `pherc0139_r1_compressed` | 1 | 38,066 / 71,831 | 0.8394 | **`0.4024`** | 27.3% | 64.2% | `5.42 s` | `31.92 MiB` |
-| `pherc1667_lasagna` (`coord_scale=4.0`) | 1 | 24,911 / 36,642 | 1.0492 | **`0.1549`** | **81.0%** | **94.9%** | `5.08 s` | `17.90 MiB` |
-| `pherc0139_1024sl_streaming` (`pcls.json` same)* | 15 | 350,000 / 38,116 | 0.8697 | `0.7666` | 18.7% | 38.0% | `7.45 s` | `117.23 MiB` |
+| Store (`5/5` pass official `WindingInferenceStore`) | Shards (`delta>=3` rays) | Dense `Δw=0` | Radial-Only MAE | `all_pairs` (`δ=0.25`) MAE (`w50`) | Official `villa_split` `[3,15]+Δ1` (`δ=0.5`) MAE (`w50`) | Time / Peak VRAM (`villa_split`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pherc0139_r2_pinch` | 1 (`2,199`, `36.1%`) | `97,198` | 0.8757 | **`0.1410`** (`97.9%`) | **`0.1770`** (`97.5%`) | `4.86 s` / `101.37 MiB` |
+| `pherc0139_r1_compressed` | 1 (`1,831`, `45.2%`) | `71,831` | 0.8394 | **`0.4024`** (`64.2%`) | **`0.3990`** (`63.8%`) | `4.67 s` / `94.79 MiB` |
+| `pherc1667_lasagna` (`coord_scale=4.0`) | 1 (`1,232`, `66.3%`) | `36,621` | 1.0479 | **`0.1545`** (`95.0%`) | **`0.1566`** (`95.0%`) | `4.50 s` / `84.42 MiB` |
+| `pherc0139_1024sl_streaming` (`same_winding_pairs.npz`) | 15 (`29,241`, `51.2%`) | `500,000` | 0.8699 | **`0.5472`** (`52.2%`) | **`0.5409`** (`52.7%`) | `9.03 s` / `253.16 MiB` |
 
-*\*Note: On the 15-shard 1,024-slice store, `+pcls` reads only the 200 exported `pcls.json` sample tracks (`38,116` pairs across 9.59 mm) rather than dense per-tile `Δw=0` chains — `final_loss` drops `0.0334 → 0.0208` and MAE drops `0.8697 → 0.7666`, confirming zero schema/dtype/orientation friction across all 15 shards (`store_num_inward_rays=0`).*
-
-![1,024-Slice Streaming & RTX 4060 PyTorch GPU spiral-fitting](docs/figures/fig6_streaming_1024_gpu.png)
+![1,024-Slice Streaming, Dense Δw=0 Chains & RTX 4060 PyTorch spiral-fitting](docs/figures/fig6_streaming_1024_gpu.png)
 
 ---
 
@@ -131,9 +130,9 @@ All metrics are copied verbatim from [`benchmarks/results.json`](benchmarks/resu
 
 ```bash
 pip install -e ".[dev]"
-pytest -v                       # 15 CPU tests (+1 CUDA GPU test when torch+CUDA is installed)
+pytest -v                       # 19 CPU tests (+2 CUDA GPU tests when torch+CUDA is installed)
 
-# End-to-end constant-memory streaming extraction from S3 -> verified multi-shard villa store + VC3D pcls.json
+# End-to-end constant-memory streaming extraction -> verified multi-shard v1 store + VC3D v1 pcls.json + same_winding_pairs.npz
 curlwind extract \
   --ct PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/2 \
   --lasagna PHerc1667/representations/predictions/lasagna/20251217075048-lasagna-20260419180421-L2/PHerc1667-20251217075048-lasagna-20260724.lasagna.json \
@@ -159,10 +158,10 @@ Drop directly into `ScrollPrize/villa/spiral-fitting/fit_spiral.py`:
 
 ## Honest Limitations
 
-- **Severe `m7` sheet mergers in `PHerc0139 R1`**: Under the true official umbilicus window (`14,490` raw pairs), `curlwind v0.3.0` lifts exact Δw from `48.38%` → `64.71%` and cuts `off-by-1+` from `45.71%` → `30.14%`, but tight `4–6 vx` mergers that fuse two wraps into a single peak with no interior CT trough remain an irreducible detection bottleneck without retraining `m7`.
-- **CT ghost-sheet guard precision vs recall on clean regions**: On `PHerc0139 R2`, the guard lowers combined flag precision (`4.83%`) because bright non-recto debris/lumen ridges trigger extra splits; on CPU L-BFGS-B downstream fit `spacing_gate_1d_plus_raw_same` edges `curlwind_full` by `0.0107` wraps (`0.2592` vs `0.2699`), whereas on the PyTorch CUDA Adam optimizer `curlwind` reaches **`0.1410`** (`w50=97.9%`). Pass `enable_ct_ghost_guard=False` if clean-region recall is preferred over `off-by-1+` suppression.
-- **Sparse `pcls.json` same-winding export on 1,024-slice streaming**: Streaming currently caps VC3D `pcls.json` visualization output at `200` sampled `same_winding` tracks across the full 9.59 mm slab, so the 15-shard GPU fit (`0.7666` MAE) is under-constrained laterally compared to the dense per-slab `Δw=0` chains (`0.1410` / `0.1549`). Persisting full dense same-winding pairs alongside the v1 store is the clear next gain if whole-scroll fitting is desired.
-- **PyTorch CUDA validator vs upstream Triton `villa/fit_spiral.py`**: `curlwind.gpu_fit` verifies native `winding_inference_crossings` v1 ingestion and exact Huber (`δ = 0.25`) + smoothness + monotonicity optimization on RTX 4060 CUDA; it does not yet execute the full Linux-only Triton `ScrollPrize/villa/spiral-fitting/fit_spiral.py` pipeline.
+- **Severe `m7` sheet mergers in `PHerc0139 R1`**: Under the true official umbilicus window (`14,490` raw pairs), `curlwind v0.4.0` lifts exact Δw from `48.38%` → `64.59%` and cuts `off-by-1+` from `45.71%` → `30.26%`, but tight `4–6 vx` mergers that fuse two wraps into a single peak with no interior CT trough remain an irreducible detection bottleneck without retraining `m7` (tightening the CT ghost guard globally was tested and hurt `R1` exact Δw by `-5.5` to `-8.9` pts).
+- **CT ghost-sheet guard precision vs recall on clean regions**: On `PHerc0139 R2`, the guard lowers combined flag precision (`4.86%`) because bright non-recto debris/lumen ridges trigger extra splits; on CPU L-BFGS-B downstream fit `spacing_gate_1d_plus_raw_same` edges `curlwind_full` by `0.0052` wraps (`0.2603` vs `0.2655`), whereas on PyTorch CUDA Adam `curlwind` reaches **`0.1410`** (`all_pairs`) / **`0.1770`** (`villa_split`). Pass `enable_ct_ghost_guard=False` if clean-region recall is preferred over `off-by-1+` suppression.
+- **1,024-slice GPU fit accuracy (`0.5409` MAE)**: Adding tile-bridged dense `Δw=0` pairs slashed the 15-shard 9.59 mm fit MAE from `0.7666` → **`0.5409`** (`w50` `38.0% → 52.7%`). Further gains on the tall slab are bounded by the embedded `R1` compressed-merger band (`z≈5152..5216`, `0.3990` MAE alone) and coarse `17×24×18` surrogate grid budget.
+- **PyTorch CUDA validator vs upstream Triton `villa/fit_spiral.py`**: All **5/5** stores load unmodified in official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore` (`cuda`, `verify=True`), and `curlwind.gpu_fit` validates both `all_pairs` and official `villa_split` (`[3, 15]` + `Δw=1`, `huber_delta=0.5`) on RTX 4060 CUDA; the full Linux-only Triton `fit_spiral.py` loop was not executed on Windows.
 
 ## License
 

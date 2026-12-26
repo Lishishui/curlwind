@@ -13,6 +13,7 @@ from .detector import extract_ray_crossings
 from .export_villa import (
     export_vc3d_point_collections,
     export_winding_inference_crossings,
+    validate_vc3d_point_collections,
     verify_winding_inference_store,
 )
 from .io_s3 import (
@@ -58,22 +59,6 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     else:
         raise SystemExit("Provide --umbilicus (optionally with --transform) or --pyramid-l5")
 
-    cx, cy = umb.center_xy(z_vals)
-    thetas = (
-        np.linspace(args.theta0, args.theta0 + 2.0 * math.pi, max(4, int(round(2.0 * math.pi / args.dtheta))), endpoint=False)
-        if args.full_circle
-        else np.linspace(args.theta0, args.theta1, max(2, int(round((args.theta1 - args.theta0) / args.dtheta)) + 1))
-    )
-    pad = 6
-    z0_b = int(math.floor(z_vals.min())) - pad
-    z1_b = int(math.ceil(z_vals.max())) + pad + 1
-    xs_b = cx[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.cos(thetas)[None, :, None]
-    ys_b = cy[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.sin(thetas)[None, :, None]
-    y0_b = int(math.floor(ys_b.min())) - pad
-    y1_b = int(math.ceil(ys_b.max())) + pad + 1
-    x0_b = int(math.floor(xs_b.min())) - pad
-    x1_b = int(math.ceil(xs_b.max())) + pad + 1
-
     ct_vol = S3ZarrVolume(args.ct)
     if int(getattr(args, "tile_z", 0)) > 0:
         m7_vol = S3ZarrVolume(args.m7) if args.m7 else None
@@ -103,6 +88,22 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    cx, cy = umb.center_xy(z_vals)
+    thetas = (
+        np.linspace(args.theta0, args.theta0 + 2.0 * math.pi, max(4, int(round(2.0 * math.pi / args.dtheta))), endpoint=False)
+        if args.full_circle
+        else np.linspace(args.theta0, args.theta1, max(2, int(round((args.theta1 - args.theta0) / args.dtheta)) + 1))
+    )
+    pad = 6
+    z0_b = int(math.floor(z_vals.min())) - pad
+    z1_b = int(math.ceil(z_vals.max())) + pad + 1
+    xs_b = cx[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.cos(thetas)[None, :, None]
+    ys_b = cy[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.sin(thetas)[None, :, None]
+    y0_b = int(math.floor(ys_b.min())) - pad
+    y1_b = int(math.ceil(ys_b.max())) + pad + 1
+    x0_b = int(math.floor(xs_b.min())) - pad
+    x1_b = int(math.ceil(xs_b.max())) + pad + 1
+
     ct_box = ct_vol.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
     m7_box = None
     las = None
@@ -127,7 +128,15 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         lasagna=las,
         theta_wraps=args.full_circle,
     )
-    guide = slab.m7 if slab.m7 is not None else (slab.las_cos if slab.las_cos is not None else slab.ct)
+    guide = (
+        slab.m7
+        if (slab.m7 is not None and args.modality in ("auto", "ct+m7"))
+        else (
+            args.lasagna_cos_sign * slab.las_cos
+            if (slab.las_cos is not None and args.modality in ("auto", "ct+lasagna"))
+            else slab.ct
+        )
+    )
     estimate_local_slopes(slab, source_field=guide)
     cv = extract_ray_crossings(slab, modality=args.modality, lasagna_cos_sign=args.lasagna_cos_sign)
     result = run_curlwind(cv, threshold=args.threshold)
@@ -147,6 +156,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         out_dir / "pcls.json",
         coord_scale=args.coord_scale,
     )
+    pcl_val = validate_vc3d_point_collections(out_dir / "pcls.json")
     ver = verify_winding_inference_store(
         store_dir, z_to_umbilicus_yx=lambda z: umb.center_yx(z / args.coord_scale) * args.coord_scale
     )
@@ -157,6 +167,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         "n_same_winding_tracks": len(result.same_winding_tracks),
         "villa_store": ver,
         "vc3d_pcls": pcl_info,
+        "vc3d_pcls_validation": pcl_val,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))

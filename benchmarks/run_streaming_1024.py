@@ -170,11 +170,14 @@ def main() -> None:
         "total_polar_rays": stats["total_polar_rays"],
         "n_certified_rays": stats["n_certified_rays"],
         "n_certified_crossings": stats["n_certified_crossings"],
+        "n_same_winding_pairs": stats["n_same_winding_pairs"],
         "zero_curl_edge_pct": stats["zero_curl_edge_pct"],
         "rays_per_sec": stats["rays_per_sec"],
         "tile_ws_mb": [stats["min_tile_ws_mb"], stats["max_tile_ws_mb"]],
         "villa_valid": stats["villa_store_verification"]["valid"],
         "num_inward_rays": stats["villa_store_verification"]["num_inward_rays"],
+        "num_eligible_delta3_rays": stats["villa_store_verification"]["num_eligible_delta3_rays"],
+        "vc3d_pcls_valid": stats["vc3d_pcls_validation"]["valid"],
         "gt_score_summary": {k: gt_score[k] for k in ("n_pairs", "exact_int_pct", "within_050_pct", "off_by_1_plus_pct", "mae_wraps")},
     }, indent=2))
 

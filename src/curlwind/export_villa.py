@@ -18,8 +18,10 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -413,9 +415,103 @@ def verify_winding_inference_store(
         "num_rays": int(len(store.origin)),
         "num_crossings": int(len(store.crossing_t)),
         "num_inward_rays": int(store.num_inward_rays),
+        "num_eligible_delta3_rays": int((store.length >= 4).sum()),
+        "pct_eligible_delta3_rays": (
+            round(100.0 * float((store.length >= 4).mean()), 2) if len(store.length) else 0.0
+        ),
         "fingerprint": store.manifest["fingerprint"],
         "sample_adjacent_min_target": float(adj_tgt.min()) if adj_tgt.size else 0.0,
         "sample_adjacent_max_target": float(adj_tgt.max()) if adj_tgt.size else 0.0,
+    }
+
+
+VC_POINTCOLLECTIONS_JSON_VERSION = "1"
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def validate_vc3d_point_collections(json_path: str | Path) -> Dict[str, Any]:
+    """Validate a point-collections JSON against VC3D PointCollections.cpp v1 rules."""
+    p = Path(json_path)
+    errors: List[str] = []
+    if not p.is_file():
+        return {"valid": False, "path": str(p), "errors": [f"missing file: {p}"]}
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if doc.get("vc_pointcollections_json_version") != VC_POINTCOLLECTIONS_JSON_VERSION:
+        errors.append(
+            f"vc_pointcollections_json_version must be {VC_POINTCOLLECTIONS_JSON_VERSION!r}, "
+            f"got {doc.get('vc_pointcollections_json_version')!r}"
+        )
+    cols = doc.get("collections")
+    if not isinstance(cols, dict):
+        errors.append("'collections' must be a JSON object")
+        return {"valid": False, "path": str(p), "errors": errors}
+
+    n_rel = 0
+    n_same = 0
+    n_pts = 0
+    for cid_str, col in cols.items():
+        if not str(cid_str).isdigit():
+            errors.append(f"non-integer collection key: {cid_str!r}")
+        if not isinstance(col, dict):
+            errors.append(f"collection {cid_str} is not an object")
+            continue
+        col_uuid = col.get("uuid")
+        if not isinstance(col_uuid, str) or not _UUID_RE.match(col_uuid):
+            errors.append(f"collection {cid_str} has invalid uuid: {col_uuid!r}")
+        if not isinstance(col.get("name"), str) or not col["name"]:
+            errors.append(f"collection {cid_str} missing non-empty name")
+        color = col.get("color")
+        if (
+            not isinstance(color, list)
+            or len(color) != 3
+            or not all(isinstance(v, (int, float)) and np.isfinite(float(v)) for v in color)
+        ):
+            errors.append(f"collection {cid_str} has invalid color: {color!r}")
+        meta = col.get("metadata")
+        if not isinstance(meta, dict) or not isinstance(meta.get("winding_is_absolute"), bool):
+            errors.append(f"collection {cid_str} metadata must include boolean winding_is_absolute")
+        pts = col.get("points")
+        if not isinstance(pts, dict):
+            errors.append(f"collection {cid_str} 'points' must be an object")
+            continue
+        has_ann = 0
+        no_ann = 0
+        for pid_str, pt in pts.items():
+            if not str(pid_str).isdigit():
+                errors.append(f"collection {cid_str} non-integer point key: {pid_str!r}")
+            pv = pt.get("p")
+            if (
+                not isinstance(pv, list)
+                or len(pv) != 3
+                or not all(isinstance(v, (int, float)) and np.isfinite(float(v)) for v in pv)
+            ):
+                errors.append(f"collection {cid_str} point {pid_str} invalid 'p': {pv!r}")
+            wa = pt.get("wind_a")
+            if wa is None:
+                no_ann += 1
+            elif isinstance(wa, (int, float)) and np.isfinite(float(wa)):
+                has_ann += 1
+            else:
+                errors.append(f"collection {cid_str} point {pid_str} invalid wind_a: {wa!r}")
+            n_pts += 1
+        if has_ann > 0 and no_ann > 0:
+            errors.append(f"collection {cid_str} mixes annotated ({has_ann}) and unannotated ({no_ann}) points")
+        elif has_ann > 0:
+            n_rel += 1
+        else:
+            n_same += 1
+
+    return {
+        "valid": len(errors) == 0,
+        "path": str(p),
+        "version": doc.get("vc_pointcollections_json_version"),
+        "num_collections": len(cols),
+        "num_relative_collections": n_rel,
+        "num_same_winding_collections": n_same,
+        "num_points": n_pts,
+        "errors": errors,
     }
 
 
@@ -428,10 +524,15 @@ def export_vc3d_point_collections(
     max_relative: int = 500,
     max_same: int = 200,
 ) -> Dict[str, Any]:
-    """Export relative-winding (with wind_a) and same-winding VC3D point collections."""
+    """Export relative-winding (with wind_a) and same-winding VC3D v1 point collections.
+
+    Strictly conforms to ScrollPrize/villa/volume-cartographer/core/src/PointCollections.cpp
+    (`vc_pointcollections_json_version = "1"`, RFC-4122 collection UUIDs, non-mixed `wind_a`).
+    """
     collections: Dict[str, Any] = {}
     cid = 1
     pid_global = 1
+    now_ms = int(time.time() * 1000)
 
     # Relative-winding collections (longest rays first)
     sorted_rays = sorted(rays, key=lambda r: -int(r.r_crossings.size))[:max_relative]
@@ -447,12 +548,15 @@ def export_vc3d_point_collections(
                 "id": pid_global,
                 "collection_id": cid,
                 "p": [float(x), float(y), float(z)],
+                "creation_time": now_ms,
                 "wind_a": float(int(r.levels[k])),
             }
             pid_global += 1
         collections[str(cid)] = {
             "id": cid,
+            "uuid": str(uuid.uuid4()),
             "name": f"curlwind_rel_{cid:04d}",
+            "color": [0.06, 0.46, 0.43],
             "metadata": {
                 "source": "curlwind",
                 "constraint_type": "relative_winding",
@@ -463,7 +567,7 @@ def export_vc3d_point_collections(
         }
         cid += 1
 
-    # Same-winding collections (no wind_a field, matching villa/spiral-fitting convention)
+    # Same-winding collections (wind_a=null, matching PointCollections.cpp & pcl_views.py)
     for tr in list(same_winding_tracks)[:max_same]:
         pts = {}
         for k in range(tr.points_zyx.shape[0]):
@@ -472,11 +576,15 @@ def export_vc3d_point_collections(
                 "id": pid_global,
                 "collection_id": cid,
                 "p": [x, y, z],
+                "creation_time": now_ms,
+                "wind_a": None,
             }
             pid_global += 1
         collections[str(cid)] = {
             "id": cid,
+            "uuid": str(uuid.uuid4()),
             "name": f"curlwind_same_{tr.track_id:04d}",
+            "color": [0.15, 0.39, 0.92],
             "metadata": {
                 "source": "curlwind",
                 "constraint_type": "same_winding",
@@ -487,12 +595,16 @@ def export_vc3d_point_collections(
         }
         cid += 1
 
-    doc = {"collections": collections}
+    doc = {
+        "vc_pointcollections_json_version": VC_POINTCOLLECTIONS_JSON_VERSION,
+        "collections": collections,
+    }
     out = Path(output_json)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     return {
         "path": str(out),
+        "version": VC_POINTCOLLECTIONS_JSON_VERSION,
         "num_relative_collections": len(sorted_rays),
         "num_same_winding_collections": min(len(same_winding_tracks), max_same),
         "num_points": pid_global - 1,

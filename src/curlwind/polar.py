@@ -201,8 +201,8 @@ def estimate_local_slopes(
     arc_step = max(r_mid * slab.dtheta, 1e-6)  # voxels per theta sample
 
     smooth = gaussian_filter(field.astype(np.float32), sigma=(0.6, 0.6, 0.8), mode="nearest")
-    # Gradients per PHYSICAL voxel along arc (r_mid * theta), z, and r
-    g_theta = np.gradient(smooth, arc_step, axis=1)
+    # Gradients per PHYSICAL voxel along arc (r * theta), z, and r
+    g_theta = np.gradient(smooth, slab.dtheta, axis=1) / np.maximum(slab.rs[None, None, :], 1.0)
     g_r = np.gradient(smooth, slab.dr, axis=2)
 
     sigma_u = max(0.8, sigma_phys_vx / arc_step)

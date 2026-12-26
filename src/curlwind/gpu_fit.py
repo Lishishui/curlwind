@@ -85,11 +85,14 @@ def fit_winding_field_gpu_from_store(
     r_range: Tuple[float, float],
     theta_wraps: bool = False,
     same_winding_pairs: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    same_winding_npz: Optional[str | Path] = None,
     coord_scale: float = 1.0,
     gz: int = 7,
     gt: int = 28,
     gr: int = 18,
-    huber_delta: float = 0.25,
+    loss_mode: str = "all_pairs",
+    huber_delta: Optional[float] = None,
+    min_delta: int = 3,
     max_delta: int = 8,
     max_rel_pairs: Optional[int] = 250_000,
     lam_smooth_t: float = 0.03,
@@ -105,8 +108,13 @@ def fit_winding_field_gpu_from_store(
     """Load a native `winding_inference_crossings` v1 store and fit W(z,theta,r) on PyTorch GPU/CPU.
 
     Strictly verifies SHA-256 array checksums, canonical manifest fingerprint, and
-    outward `ray_orientation` via `VerifiedCrossingStore` before optimizing exact
-    `spiral-fitting` Huber loss (`delta=0.25`) + smoothness + monotonicity.
+    outward `ray_orientation` via `VerifiedCrossingStore`.
+
+    Modes:
+    - `"all_pairs"`: uses `store.all_pairs(min_delta=1, max_delta=max_delta)` (default `delta=0.25`).
+    - `"villa_split"`: mirrors official `ScrollPrize/villa/spiral-fitting` dual-sampler
+      (`sample_relative(min_delta=3, max_delta=15)` + `sample_adjacent()`, 50/50 weight,
+      default `huber_delta=0.5`).
     """
     import torch
     import torch.nn.functional as F
@@ -118,7 +126,20 @@ def fit_winding_field_gpu_from_store(
         verify=True,
         z_to_umbilicus_yx=lambda z: umbilicus.center_yx(z / cs) * cs,
     )
-    rel_pts, rel_tgt = store.all_pairs(min_delta=1, max_delta=max_delta, max_pairs=max_rel_pairs, seed=seed)
+    elig_d3 = int((store.length >= 4).sum())
+    if loss_mode == "villa_split":
+        eff_huber = 0.5 if huber_delta is None else float(huber_delta)
+        n_each = max(1, (int(max_rel_pairs) if max_rel_pairs is not None else 250_000) // 2)
+        eff_max_d = max(int(max_delta), 15)
+        r_pts, r_tgt = store.sample_relative(n_each, min_delta=int(min_delta), max_delta=eff_max_d, seed=seed)
+        d_pts, d_tgt = store.sample_adjacent(n_each, seed=seed + 1)
+        rel_pts = np.concatenate([r_pts, d_pts], axis=0) if (r_pts.shape[0] and d_pts.shape[0]) else (r_pts if r_pts.shape[0] else d_pts)
+        rel_tgt = np.concatenate([r_tgt, d_tgt], axis=0) if (r_tgt.shape[0] and d_tgt.shape[0]) else (r_tgt if r_tgt.shape[0] else d_tgt)
+    elif loss_mode == "all_pairs":
+        eff_huber = 0.25 if huber_delta is None else float(huber_delta)
+        rel_pts, rel_tgt = store.all_pairs(min_delta=1, max_delta=max_delta, max_pairs=max_rel_pairs, seed=seed)
+    else:
+        raise ValueError(f"Unknown loss_mode={loss_mode!r}; expected 'all_pairs' or 'villa_split'")
     if rel_pts.shape[0] == 0:
         raise ValueError(f"No relative pairs found in store {store_dir}")
 
@@ -126,6 +147,16 @@ def fit_winding_field_gpu_from_store(
     p_rel = rel_pts.astype(np.float64) / cs
     t_rel = rel_tgt.astype(np.float64)
     n_rel = int(t_rel.shape[0])
+
+    if same_winding_pairs is None and same_winding_npz is not None:
+        npz_path = Path(same_winding_npz)
+        if npz_path.is_file():
+            with np.load(npz_path, allow_pickle=False) as data:
+                npz_cs = float(data["coord_scale"]) if "coord_scale" in data else cs
+                same_winding_pairs = (
+                    data["points_zyx"].astype(np.float64) / max(npz_cs, 1e-12),
+                    data["target_delta_w"].astype(np.float64),
+                )
 
     n_same = 0
     if same_winding_pairs is not None and same_winding_pairs[0].shape[0] > 0:
@@ -196,7 +227,7 @@ def fit_winding_field_gpu_from_store(
         w0 = _trilinear_sample_torch(W, z0_t, th0_t, r0_t, z_min, z_max, th_min, th_max, r_min, r_max, theta_wraps)
         w1 = _trilinear_sample_torch(W, z1_t, th1_t, r1_t, z_min, z_max, th_min, th_max, r_min, r_max, theta_wraps)
         pred_dw = w1 - w0
-        loss = torch.sum(w_t * F.huber_loss(pred_dw, tgt_t, reduction="none", delta=float(huber_delta)))
+        loss = torch.sum(w_t * F.huber_loss(pred_dw, tgt_t, reduction="none", delta=eff_huber))
 
         if shape[2] >= 3 and lam_smooth_r > 0:
             d2r = W[:, :, 2:] - 2.0 * W[:, :, 1:-1] + W[:, :, :-2]
@@ -240,8 +271,11 @@ def fit_winding_field_gpu_from_store(
     stats = {
         "device": str(dev),
         "gpu_name": gpu_name,
+        "loss_mode": loss_mode,
+        "huber_delta": eff_huber,
         "store_num_rays": int(len(store.origin)),
         "store_num_crossings": int(len(store.crossing_t)),
+        "store_eligible_delta3_rays": elig_d3,
         "store_num_inward_rays": int(store.num_inward_rays),
         "store_num_shards": len(store.manifest["shards"]),
         "store_fingerprint": store.manifest["fingerprint"],

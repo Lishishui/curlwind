@@ -101,11 +101,18 @@ def main() -> None:
             same_winding_pairs=(sp, st), gz=5, gt=24, gr=16, steps=450, lr=0.08,
         )
         ev_full = evaluate_winding_field(mdl_full, gt_pts, gt_w)
+        mdl_vs, st_vs = fit_winding_field_gpu_from_store(
+            STORE_DIR / store_name, umb139,
+            z_range=(float(z_vals[0]), float(z_vals[-1])), theta_range=(th0, th1), r_range=(r0, r1),
+            same_winding_pairs=(sp, st), loss_mode="villa_split", gz=5, gt=24, gr=16, steps=450, lr=0.08,
+        )
+        ev_vs = evaluate_winding_field(mdl_vs, gt_pts, gt_w)
         gpu_results[key] = {
             "radial_only_store": {**st_rel, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_rel.items()}},
             "store_plus_same_winding": {**st_full, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_full.items()}},
+            "villa_split_plus_same_winding": {**st_vs, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_vs.items()}},
         }
-        print(f"GPU [{key:24s}] radial MAE={ev_rel['mae_wraps']:.4f} | +same MAE={ev_full['mae_wraps']:.4f} w25={ev_full['within_025_pct']:.1f}% w50={ev_full['within_050_pct']:.1f}% ({st_full['fit_time_s']:.2f}s, {st_full['peak_vram_mb']:.1f} MB VRAM, {st_full['device']})")
+        print(f"GPU [{key:24s}] radial MAE={ev_rel['mae_wraps']:.4f} | +same MAE={ev_full['mae_wraps']:.4f} w50={ev_full['within_050_pct']:.1f}% | villa_split MAE={ev_vs['mae_wraps']:.4f} w50={ev_vs['within_050_pct']:.1f}% ({st_vs['fit_time_s']:.2f}s, {st_vs['peak_vram_mb']:.1f} MB VRAM, {st_vs['device']})")
 
     # 2. PHerc1667 ct+lasagna (ZERO m7, coord_scale=4.0)
     ct1667 = S3ZarrVolume("PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr/2")
@@ -149,11 +156,18 @@ def main() -> None:
         coord_scale=4.0, same_winding_pairs=(sp16, st16), gz=5, gt=24, gr=16, steps=450, lr=0.08,
     )
     ev16_f = evaluate_winding_field(mdl16_f, gt16_pts, gt16_w)
+    mdl16_vs, st16_vs = fit_winding_field_gpu_from_store(
+        STORE_DIR / "pherc1667_lasagna", umb16,
+        z_range=(float(z_vals16[0]), float(z_vals16[-1])), theta_range=(1.39, 1.74), r_range=(860.0, 1185.0),
+        coord_scale=4.0, same_winding_pairs=(sp16, st16), loss_mode="villa_split", gz=5, gt=24, gr=16, steps=450, lr=0.08,
+    )
+    ev16_vs = evaluate_winding_field(mdl16_vs, gt16_pts, gt16_w)
     gpu_results["pherc1667_lasagna"] = {
         "radial_only_store": {**st16_r, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev16_r.items()}},
         "store_plus_same_winding": {**st16_f, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev16_f.items()}},
+        "villa_split_plus_same_winding": {**st16_vs, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev16_vs.items()}},
     }
-    print(f"GPU [{'pherc1667_lasagna':24s}] radial MAE={ev16_r['mae_wraps']:.4f} | +same MAE={ev16_f['mae_wraps']:.4f} w25={ev16_f['within_025_pct']:.1f}% w50={ev16_f['within_050_pct']:.1f}% ({st16_f['fit_time_s']:.2f}s, {st16_f['peak_vram_mb']:.1f} MB VRAM)")
+    print(f"GPU [{'pherc1667_lasagna':24s}] radial MAE={ev16_r['mae_wraps']:.4f} | +same MAE={ev16_f['mae_wraps']:.4f} w50={ev16_f['within_050_pct']:.1f}% | villa_split MAE={ev16_vs['mae_wraps']:.4f} w50={ev16_vs['within_050_pct']:.1f}% ({st16_vs['fit_time_s']:.2f}s, {st16_vs['peak_vram_mb']:.1f} MB VRAM)")
 
     # 3. PHerc0139 1,024-slice multi-shard streaming store (256 z-samples, 9.59 mm)
     s1024_dir = STORE_DIR / "pherc0139_1024sl_streaming"
@@ -179,40 +193,33 @@ def main() -> None:
             same_winding_pairs=None, gz=17, gt=24, gr=18, max_rel_pairs=350_000, steps=500, lr=0.08,
         )
         ev_l = evaluate_winding_field(mdl_l, gt_l_pts, gt_l_w)
-        # Also evaluate with sampled pcls.json same-winding tracks directly from disk!
-        pcl_path = ROOT / "outputs" / "pherc0139_1024sl_streaming" / "pcls.json"
-        sp_pcl_a, sp_pcl_b = [], []
-        if pcl_path.is_file():
-            doc = json.loads(pcl_path.read_text(encoding="utf-8"))
-            for col in doc["collections"].values():
-                if col.get("metadata", {}).get("constraint_type") == "same_winding":
-                    pts_c = list(col["points"].values())
-                    pts_zyx = [[p["p"][2], p["p"][1], p["p"][0]] for p in pts_c]
-                    L = len(pts_zyx)
-                    for step in (1, 3, 6):
-                        for a in range(0, L - step):
-                            sp_pcl_a.append(pts_zyx[a])
-                            sp_pcl_b.append(pts_zyx[a + step])
-        if sp_pcl_a:
-            sp_l = np.stack([np.asarray(sp_pcl_a, np.float32), np.asarray(sp_pcl_b, np.float32)], axis=1)
-            st_l_arr = np.zeros(len(sp_pcl_a), dtype=np.float32)
-            mdl_lf, st_lf = fit_winding_field_gpu_from_store(
-                s1024_dir, umb139,
-                z_range=(float(z_vals_l[0]), float(z_vals_l[-1])), theta_range=(th0, th1), r_range=(r0, r1),
-                same_winding_pairs=(sp_l, st_l_arr), gz=17, gt=24, gr=18, max_rel_pairs=350_000, steps=500, lr=0.08,
-            )
-            ev_lf = evaluate_winding_field(mdl_lf, gt_l_pts, gt_l_w)
-        else:
-            mdl_lf, st_lf, ev_lf = mdl_l, st_l, ev_l
+        # Dense tile-bridged Δw=0 pairs exported by streaming v0.4.0!
+        same_npz = ROOT / "outputs" / "pherc0139_1024sl_streaming" / "same_winding_pairs.npz"
+        mdl_lf, st_lf = fit_winding_field_gpu_from_store(
+            s1024_dir, umb139,
+            z_range=(float(z_vals_l[0]), float(z_vals_l[-1])), theta_range=(th0, th1), r_range=(r0, r1),
+            same_winding_npz=same_npz if same_npz.is_file() else None,
+            gz=17, gt=24, gr=18, max_rel_pairs=350_000, steps=500, lr=0.08,
+        )
+        ev_lf = evaluate_winding_field(mdl_lf, gt_l_pts, gt_l_w)
+        mdl_lvs, st_lvs = fit_winding_field_gpu_from_store(
+            s1024_dir, umb139,
+            z_range=(float(z_vals_l[0]), float(z_vals_l[-1])), theta_range=(th0, th1), r_range=(r0, r1),
+            same_winding_npz=same_npz if same_npz.is_file() else None,
+            loss_mode="villa_split",
+            gz=17, gt=24, gr=18, max_rel_pairs=350_000, steps=500, lr=0.08,
+        )
+        ev_lvs = evaluate_winding_field(mdl_lvs, gt_l_pts, gt_l_w)
         gpu_results["pherc0139_1024sl_streaming"] = {
             "radial_only_store": {**st_l, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_l.items()}},
-            "store_plus_pcls_same_winding": {**st_lf, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_lf.items()}},
+            "store_plus_dense_same_winding": {**st_lf, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_lf.items()}},
+            "villa_split_plus_dense_same_winding": {**st_lvs, **{k: round(v, 4) if isinstance(v, float) else v for k, v in ev_lvs.items()}},
         }
-        print(f"GPU [{'pherc0139_1024sl_stream':24s}] shards={st_lf['store_num_shards']} radial MAE={ev_l['mae_wraps']:.4f} | +pcls MAE={ev_lf['mae_wraps']:.4f} w25={ev_lf['within_025_pct']:.1f}% w50={ev_lf['within_050_pct']:.1f}% ({st_lf['fit_time_s']:.2f}s, {st_lf['peak_vram_mb']:.1f} MB VRAM)")
+        print(f"GPU [{'pherc0139_1024sl_stream':24s}] shards={st_lf['store_num_shards']} same={st_lf['n_same_pairs']} | radial={ev_l['mae_wraps']:.4f} | +dense={ev_lf['mae_wraps']:.4f} w50={ev_lf['within_050_pct']:.1f}% | villa_split={ev_lvs['mae_wraps']:.4f} w50={ev_lvs['within_050_pct']:.1f}% ({st_lvs['fit_time_s']:.2f}s, {st_lvs['peak_vram_mb']:.1f} MB VRAM)")
 
     # Merge GPU + streaming results cleanly into benchmarks/results.json
     results = json.loads(BENCH_JSON.read_text(encoding="utf-8"))
-    results["version"] = "0.3.0"
+    results["version"] = "0.4.0"
     results["gpu_spiral_fitting"] = gpu_results
     if STREAM_JSON.is_file():
         results["pherc0139_1024sl_streaming"] = json.loads(STREAM_JSON.read_text(encoding="utf-8"))

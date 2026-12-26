@@ -15,6 +15,7 @@ from .detector import extract_ray_crossings
 from .export_villa import (
     export_vc3d_point_collections,
     export_winding_inference_crossings,
+    validate_vc3d_point_collections,
     verify_winding_inference_store,
 )
 from .io_s3 import S3ZarrVolume, Umbilicus, load_lasagna_slab
@@ -23,6 +24,7 @@ from .topology import (
     BurgersField,
     CertifiedRay,
     SameWindingTrack,
+    build_same_winding_pairs,
     certify_and_split_rays,
     compute_burgers_field,
     extract_same_winding_tracks,
@@ -131,6 +133,8 @@ def extract_streaming(
     threshold: float = 0.75,
     min_crossings: int = 2,
     include_same_winding: bool = True,
+    export_same_winding_pairs: bool = True,
+    max_same_winding_pairs: Optional[int] = 500_000,
     min_track_points: int = 6,
     max_tracks: int = 200,
     coord_scale: float = 1.0,
@@ -171,7 +175,10 @@ def extract_streaming(
     oz0, oy0, ox0 = (int(v) for v in source_origin_zyx)
 
     all_rays: List[CertifiedRay] = []
-    all_tracks: List[SameWindingTrack] = []
+    tracks_by_tile: List[List[SameWindingTrack]] = []
+    per_tile_track_cap = max(8, math.ceil(int(max_tracks) / max(len(tile_plan), 1)) * 2)
+    same_pair_chunks: List[np.ndarray] = []
+    n_same_pairs_raw = 0
     b_stats = {
         "total_edges": 0,
         "burgers_1step": 0,
@@ -278,22 +285,33 @@ def extract_streaming(
                         edge_confidences=r.edge_confidences,
                     )
                 )
-        if include_same_winding and len(all_tracks) < max_tracks:
-            tracks_t = extract_same_winding_tracks(cv, bf, threshold=threshold, min_points=min_track_points, max_tracks=max_tracks)
+        if include_same_winding and max_tracks > 0:
+            tracks_t = extract_same_winding_tracks(
+                cv, bf, threshold=threshold, min_points=min_track_points, max_tracks=max(per_tile_track_cap * 4, max_tracks)
+            )
+            tile_kept: List[SameWindingTrack] = []
             for tr in tracks_t:
                 iz_loc = int(tr.iz_indices[0])
                 if core0 <= iz_loc < core1:
-                    all_tracks.append(
+                    tile_kept.append(
                         SameWindingTrack(
-                            track_id=len(all_tracks),
+                            track_id=0,
                             points_zyx=tr.points_zyx,
                             iz_indices=tr.iz_indices + t0,
                             it_indices=tr.it_indices,
                             min_confidence=tr.min_confidence,
                         )
                     )
-                    if len(all_tracks) >= max_tracks:
+                    if len(tile_kept) >= per_tile_track_cap:
                         break
+            tracks_by_tile.append(tile_kept)
+        if export_same_winding_pairs:
+            sp_t, _ = build_same_winding_pairs(
+                cv, bf, threshold=threshold, certified=True, z_core_range=(core0, core1)
+            )
+            if sp_t.shape[0] > 0:
+                same_pair_chunks.append(sp_t.astype(np.float32, copy=False))
+                n_same_pairs_raw += int(sp_t.shape[0])
         solve_s += time.perf_counter() - t_sv0
 
         ws_now = _get_ws_mb()
@@ -306,8 +324,29 @@ def extract_streaming(
 
     all_rays.sort(key=lambda r: (r.iz, r.it, int(r.orig_indices[0]) if r.orig_indices.size else 0))
 
+    # Round-robin selection across ALL tiles prevents Tile-0 track starvation
+    all_tracks: List[SameWindingTrack] = []
+    if include_same_winding and max_tracks > 0 and tracks_by_tile:
+        round_idx = 0
+        while len(all_tracks) < max_tracks:
+            added = False
+            for tlist in tracks_by_tile:
+                if round_idx < len(tlist):
+                    tr = tlist[round_idx]
+                    tr.track_id = len(all_tracks)
+                    all_tracks.append(tr)
+                    added = True
+                    if len(all_tracks) >= max_tracks:
+                        break
+            if not added:
+                break
+            round_idx += 1
+
     store_ver = None
     pcl_info = None
+    pcl_val = None
+    same_pairs_path = None
+    n_same_pairs_saved = 0
     if output_dir is not None:
         out_p = Path(output_dir)
         out_p.mkdir(parents=True, exist_ok=True)
@@ -334,8 +373,29 @@ def extract_streaming(
             z_to_umbilicus_yx=lambda z: umbilicus.center_yx(z / coord_scale) * coord_scale,
         )
         pcl_info = export_vc3d_point_collections(
-            all_rays, all_tracks, out_p / "pcls.json", coord_scale=coord_scale
+            all_rays, all_tracks, out_p / "pcls.json", coord_scale=coord_scale, max_same=max_tracks
         )
+        pcl_val = validate_vc3d_point_collections(out_p / "pcls.json")
+        if export_same_winding_pairs and same_pair_chunks:
+            sp_all = np.concatenate(same_pair_chunks, axis=0)
+            if max_same_winding_pairs is not None and sp_all.shape[0] > int(max_same_winding_pairs):
+                rng = np.random.default_rng(0)
+                idx = np.sort(rng.choice(sp_all.shape[0], size=int(max_same_winding_pairs), replace=False))
+                sp_all = sp_all[idx]
+            if float(coord_scale) != 1.0:
+                sp_all = (sp_all * np.float32(coord_scale)).astype(np.float32, copy=False)
+            n_same_pairs_saved = int(sp_all.shape[0])
+            same_pairs_path = str(out_p / "same_winding_pairs.npz")
+            np.savez(
+                same_pairs_path,
+                points_zyx=sp_all.astype(np.float32, copy=False),
+                target_delta_w=np.zeros(n_same_pairs_saved, dtype=np.float32),
+                coord_scale=np.asarray(float(coord_scale), dtype=np.float64),
+            )
+            del sp_all
+        same_pair_chunks.clear()
+    else:
+        n_same_pairs_saved = n_same_pairs_raw
 
     wall_s = time.perf_counter() - t_wall0
     total_polar_rays = nz * ntheta
@@ -353,6 +413,9 @@ def extract_streaming(
         "n_certified_rays": len(all_rays),
         "n_certified_crossings": int(sum(r.r_crossings.size for r in all_rays)),
         "n_same_winding_tracks": len(all_tracks),
+        "n_same_winding_pairs_raw": int(n_same_pairs_raw),
+        "n_same_winding_pairs": int(n_same_pairs_saved),
+        "same_winding_pairs_path": same_pairs_path,
         "burgers_stats": b_stats,
         "zero_curl_edge_pct": zero_curl_pct,
         "io_s": round(io_s, 3),
@@ -364,6 +427,7 @@ def extract_streaming(
         "max_tile_ws_mb": round(max(tile_ws_mb), 1) if tile_ws_mb else None,
         "villa_store_verification": store_ver,
         "vc3d_pcls_export": pcl_info,
+        "vc3d_pcls_validation": pcl_val,
     }
     if output_dir is not None:
         (Path(output_dir) / "summary.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")

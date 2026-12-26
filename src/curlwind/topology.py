@@ -836,14 +836,20 @@ def build_same_winding_pairs(
     certified: bool = True,
     theta_strides: Tuple[int, ...] = (1, 3, 6, 12),
     z_strides: Tuple[int, ...] = (1, 2, 4),
+    z_core_range: Optional[Tuple[int, int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Build multi-step same-winding pairs (delta_w = 0) along theta and z chains.
 
     Mirrors villa/spiral-fitting PCL strip supervision so global winding-field
-    solvers eliminate the radial-only f(z, theta) phase nullspace.
+    solvers eliminate the radial-only f(z, theta) phase nullspace. When
+    ``z_core_range=(core0, core1)`` is passed (for streaming tiles), theta pairs
+    are emitted only for ``core0 <= iz < core1`` and z pairs ``(z1 < z2)`` only
+    when ``core0 <= z1 < core1`` (walking ``z2`` into the overlap so seams link
+    with zero duplicate pairs).
     """
     slab = cv.slab
     Nz, Nt, _ = slab.shape
+    c0, c1 = (0, Nz) if z_core_range is None else (int(z_core_range[0]), int(z_core_range[1]))
     pa: List[List[float]] = []
     pb: List[List[float]] = []
 
@@ -881,24 +887,39 @@ def build_same_winding_pairs(
             cs.append(float(et[k]))
         return min(cs) >= threshold
 
-    # Walk maximal theta chains
+    # Walk maximal theta chains (with full-circle wrap when slab.theta_wraps is True)
     vis_t = [[np.zeros(cv.r_cross[iz][it].size, dtype=bool) for it in range(Nt)] for iz in range(Nz)]
-    for iz in range(Nz):
+    for iz in range(max(0, c0), min(Nz, c1)):
         for it in range(Nt):
             for k in range(cv.r_cross[iz][it].size):
                 if vis_t[iz][it][k] or not _ok(iz, it, k):
                     continue
                 chain = [(it, k)]
                 vis_t[iz][it][k] = True
+                # On full-circle rings, walk backward first so a chain starting at it=0
+                # merges seamlessly across the Nt-1 -> 0 seam into one maximal contiguous arc.
+                if slab.theta_wraps:
+                    bt, bk = it, k
+                    while len(chain) < Nt:
+                        pk = int(burgers.match_t_bwd[iz][bt][bk])
+                        prev_t = (bt - 1) % Nt
+                        if pk < 0 or vis_t[iz][prev_t][pk] or not _ok(iz, prev_t, pk):
+                            break
+                        vis_t[iz][prev_t][pk] = True
+                        chain.append((prev_t, pk))
+                        bt, bk = prev_t, pk
+                    chain.reverse()
                 ct, ck = it, k
-                while ct + 1 < Nt:
-                    nk = int(burgers.match_t_fwd[iz][ct][ck])
-                    if nk < 0 or vis_t[iz][ct + 1][nk] or not _ok(iz, ct + 1, nk):
+                while len(chain) < Nt:
+                    if not slab.theta_wraps and ct + 1 >= Nt:
                         break
-                    vis_t[iz][ct + 1][nk] = True
-                    chain.append((ct + 1, nk))
-                    ct += 1
-                    ck = nk
+                    nk = int(burgers.match_t_fwd[iz][ct][ck])
+                    nxt_t = (ct + 1) % Nt
+                    if nk < 0 or vis_t[iz][nxt_t][nk] or not _ok(iz, nxt_t, nk):
+                        break
+                    vis_t[iz][nxt_t][nk] = True
+                    chain.append((nxt_t, nk))
+                    ct, ck = nxt_t, nk
                 L = len(chain)
                 if L >= 2:
                     for step in theta_strides:
@@ -909,7 +930,7 @@ def build_same_winding_pairs(
                             pa.append(_pt(iz, t1, float(cv.r_cross[iz][t1][k1])))
                             pb.append(_pt(iz, t2, float(cv.r_cross[iz][t2][k2])))
 
-    # Walk maximal z chains
+    # Walk maximal z chains (emit pair only when z1 belongs to [c0, c1))
     vis_z = [[np.zeros(cv.r_cross[iz][it].size, dtype=bool) for it in range(Nt)] for iz in range(Nz)]
     for it in range(Nt):
         for iz in range(Nz):
@@ -932,6 +953,8 @@ def build_same_winding_pairs(
                     for step in z_strides:
                         for a in range(0, L - step):
                             z1, k1 = chain[a]
+                            if not (c0 <= z1 < c1):
+                                continue
                             z2, k2 = chain[a + step]
                             pa.append(_pt(z1, it, float(cv.r_cross[z1][it][k1])))
                             pb.append(_pt(z2, it, float(cv.r_cross[z2][it][k2])))
