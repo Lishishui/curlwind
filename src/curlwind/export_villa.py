@@ -123,6 +123,7 @@ def export_winding_inference_crossings(
     coordinate_space: str = "reference zarr scale-0 voxels",
     coord_scale: float = 1.0,
     source_cache: str = "curlwind",
+    spiral_outward_sense: Optional[Dict[str, Any]] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
     overwrite: bool = True,
 ) -> Dict[str, Any]:
@@ -230,6 +231,8 @@ def export_winding_inference_crossings(
         "coord_scale": cs,
         "method": "discrete_burgers_loop_closure_v2",
     }
+    if spiral_outward_sense is not None:
+        source_attrs["spiral_outward_sense"] = spiral_outward_sense
     if extra_metadata:
         source_attrs.update(extra_metadata)
 

@@ -1,6 +1,6 @@
 """curlwind: Topological loop-closure relative-winding constraint generator."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from .detector import (
     CrossingVolume,
@@ -19,9 +19,16 @@ from .export_villa import (
 from .io_s3 import (
     estimate_umbilicus_from_pyramid,
     load_transformed_umbilicus,
+    sample_lasagna_to_polar,
     transform_umbilicus_points,
 )
-from .polar import PolarSlab, estimate_local_slopes, resample_to_polar
+from .polar import (
+    PolarSlab,
+    SpiralSenseEstimate,
+    estimate_local_slopes,
+    estimate_spiral_outward_sense,
+    resample_to_polar,
+)
 from .streaming import extract_streaming
 from .topology import (
     CertifiedRay,
@@ -41,12 +48,14 @@ __all__ = [
     "ARTIFACT_TYPE",
     "FORMAT_VERSION",
     "PolarSlab",
+    "SpiralSenseEstimate",
     "CrossingVolume",
     "CertifiedRay",
     "SameWindingTrack",
     "TopologyResult",
     "resample_to_polar",
     "estimate_local_slopes",
+    "estimate_spiral_outward_sense",
     "build_sheet_score",
     "estimate_local_period",
     "extract_ray_crossings",
@@ -64,6 +73,7 @@ __all__ = [
     "fit_winding_field",
     "evaluate_winding_field",
     "load_transformed_umbilicus",
+    "sample_lasagna_to_polar",
     "transform_umbilicus_points",
     "estimate_umbilicus_from_pyramid",
 ]

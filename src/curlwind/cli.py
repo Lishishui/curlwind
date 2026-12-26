@@ -23,7 +23,11 @@ from .io_s3 import (
     load_transformed_umbilicus,
     load_umbilicus,
 )
-from .polar import estimate_local_slopes, resample_to_polar
+from .polar import (
+    estimate_local_slopes,
+    estimate_spiral_outward_sense,
+    resample_to_polar,
+)
 from .streaming import extract_streaming
 from .topology import run_curlwind
 
@@ -138,6 +142,8 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         )
     )
     estimate_local_slopes(slab, source_field=guide)
+    sense_est = estimate_spiral_outward_sense(slab)
+    sense_dict = sense_est.to_dict()
     cv = extract_ray_crossings(slab, modality=args.modality, lasagna_cos_sign=args.lasagna_cos_sign)
     result = run_curlwind(cv, threshold=args.threshold)
 
@@ -148,6 +154,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         store_dir,
         max_rays_per_shard=args.max_rays_per_shard,
         coord_scale=args.coord_scale,
+        spiral_outward_sense=sense_dict,
         extra_metadata={"ct": args.ct, "modality": cv.modality, "threshold": args.threshold},
     )
     pcl_info = export_vc3d_point_collections(
@@ -163,6 +170,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     summary = {
         "modality": cv.modality,
         "slab_shape": list(slab.shape),
+        "spiral_outward_sense": sense_dict,
         "n_certified_rays": len(result.certified_rays),
         "n_same_winding_tracks": len(result.same_winding_tracks),
         "villa_store": ver,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
@@ -263,3 +263,196 @@ def estimate_local_slopes(
     slab.coherence_theta = coh_t
     slab.cos_alpha = cos_alpha
     return slab
+
+
+@dataclass
+class SpiralSenseEstimate:
+    """Blind estimate of ScrollPrize/villa ``spiral_outward_sense`` (``CW`` / ``ACW``).
+
+    Follows the exact ScrollPrize/villa/spiral-fitting sign convention in image
+    coordinates (+x right, +y down, theta = atan2(y - cy, x - cx)):
+      - ``dr / dtheta > 0`` -> ``"CW"``  (r increases as theta increases clockwise)
+      - ``dr / dtheta < 0`` -> ``"ACW"`` (_acw_flip_scale = [1, 1, -1] reverses theta)
+    """
+
+    sense: str
+    dr_per_winding_signed: float
+    dr_per_winding_se: float
+    z_score: float
+    ring_agreement: float
+    n_rings: int
+    n_samples: int
+    theta_span_rad: float
+    max_harmonic: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sense": self.sense,
+            "dr_per_winding_signed": float(self.dr_per_winding_signed),
+            "dr_per_winding_se": float(self.dr_per_winding_se),
+            "z_score": float(self.z_score),
+            "ring_agreement": float(self.ring_agreement),
+            "n_rings": int(self.n_rings),
+            "n_samples": int(self.n_samples),
+            "theta_span_rad": float(self.theta_span_rad),
+            "max_harmonic": int(self.max_harmonic),
+        }
+
+
+def _circular_span(thetas: np.ndarray) -> float:
+    """Return covered azimuthal arc length in radians (2*pi minus largest empty gap)."""
+    if thetas.size < 2:
+        return 0.0
+    ang = np.sort(np.mod(thetas, 2.0 * np.pi))
+    gaps = np.diff(ang)
+    wrap_gap = float(ang[0] + 2.0 * np.pi - ang[-1])
+    max_gap = max(float(gaps.max()), wrap_gap)
+    return float(max(0.0, 2.0 * np.pi - max_gap))
+
+
+def estimate_spiral_outward_sense(
+    slab: PolarSlab,
+    *,
+    min_coherence: float = 0.25,
+    min_theta_span_rad: float = float(np.pi),
+    max_harmonic: int = 2,
+    r_band_width_vx: float = 20.0,
+    min_ring_samples: Optional[int] = None,
+    max_cond: float = 1e4,
+    min_rings: int = 3,
+    min_z_score: float = 3.0,
+    min_abs_dr: float = 3.0,
+) -> SpiralSenseEstimate:
+    """Blindly estimate ``spiral_outward_sense`` via harmonic-debiased WLS per ring.
+
+    For each ``(z, r_band)`` ring, fits::
+
+        dr/dtheta(theta) ≈ c0 + sum_{m=1..max_harmonic} [a_m cos(m*theta) + b_m sin(m*theta)]
+
+    with coherence weights ``w = coherence_theta``. The DC term ``c0`` equals
+    ``signed_dr_per_winding / (2*pi)`` and is debiased against off-center
+    umbilicus displacement (``m=1``) and elliptical crushing (``m=2``) even when
+    azimuthal sectors are missing due to tears or cropping.
+    """
+    if slab.slope_theta_rad is None or slab.coherence_theta is None:
+        estimate_local_slopes(slab)
+    assert slab.slope_theta_rad is not None and slab.coherence_theta is not None
+
+    nz, nt, nr = slab.shape
+    thetas = slab.thetas.astype(np.float64)
+    rs = np.maximum(slab.rs.astype(np.float64), 1.0)
+    slopes = slab.slope_theta_rad.astype(np.float64)
+    cohs = slab.coherence_theta.astype(np.float64)
+
+    m_max = max(0, int(max_harmonic))
+    n_cols = 1 + 2 * m_max
+    req_samples = (
+        int(min_ring_samples)
+        if min_ring_samples is not None
+        else max(16, 2 * m_max + 4)
+    )
+    band_w = max(1, int(round(float(r_band_width_vx) / max(slab.dr, 1e-6))))
+    band_w = min(band_w, nr)
+    r_edges = list(range(0, nr, band_w))
+    if not r_edges:
+        r_edges = [0]
+
+    # Precompute azimuthal basis (nt, 1 + 2*max_harmonic)
+    basis = [np.ones(nt, dtype=np.float64)]
+    for m in range(1, m_max + 1):
+        basis.append(np.cos(m * thetas))
+        basis.append(np.sin(m * thetas))
+    X_theta = np.stack(basis, axis=1)
+
+    c0_rings: List[float] = []
+    spans: List[float] = []
+    total_samples = 0
+
+    for zi in range(nz):
+        sl_z = slopes[zi]
+        co_z = cohs[zi]
+        for r0 in r_edges:
+            r1 = min(nr, r0 + band_w)
+            if r1 <= r0:
+                continue
+            sl_b = sl_z[:, r0:r1]
+            co_b = co_z[:, r0:r1]
+            s_arc_abs = np.abs(sl_b) / rs[None, r0:r1]
+            valid = (
+                np.isfinite(sl_b)
+                & np.isfinite(co_b)
+                & (co_b >= float(min_coherence))
+                & (s_arc_abs < 1.24)
+            )
+            n_val = int(np.count_nonzero(valid))
+            if n_val < req_samples:
+                continue
+            t_idx, r_idx = np.nonzero(valid)
+            span = _circular_span(thetas[np.unique(t_idx)])
+            if span < float(min_theta_span_rad):
+                continue
+
+            y = sl_b[t_idx, r_idx]
+            w = co_b[t_idx, r_idx]
+            sw = np.sqrt(w)
+            Xw = X_theta[t_idx] * sw[:, None]
+            yw = y * sw
+
+            # Check conditioning of weighted normal matrix X^T W X
+            gram = Xw.T @ Xw
+            cond = float(np.linalg.cond(gram)) if n_cols > 1 else 1.0
+            if not np.isfinite(cond) or cond >= float(max_cond):
+                continue
+
+            beta, _, _, _ = np.linalg.lstsq(Xw, yw, rcond=None)
+            c0 = float(beta[0])
+            if not np.isfinite(c0):
+                continue
+            c0_rings.append(c0)
+            spans.append(span)
+            total_samples += n_val
+
+    n_rings = len(c0_rings)
+    if n_rings == 0:
+        return SpiralSenseEstimate(
+            sense="UNKNOWN",
+            dr_per_winding_signed=0.0,
+            dr_per_winding_se=float("inf"),
+            z_score=0.0,
+            ring_agreement=0.0,
+            n_rings=0,
+            n_samples=0,
+            theta_span_rad=0.0,
+            max_harmonic=m_max,
+        )
+
+    c0_arr = np.asarray(c0_rings, dtype=np.float64)
+    dr_arr = (2.0 * np.pi) * c0_arr
+    dr_med = float(np.median(dr_arr))
+    mad = float(np.median(np.abs(dr_arr - dr_med)))
+    se = float(1.4826 * mad / np.sqrt(n_rings))
+    z_score = float(abs(dr_med) / max(se, 1e-6))
+    sgn = 1.0 if dr_med > 0 else (-1.0 if dr_med < 0 else 0.0)
+    agreement = float(np.mean(np.sign(dr_arr) == sgn)) if sgn != 0.0 else 0.0
+    med_span = float(np.median(spans))
+
+    if (
+        n_rings >= int(min_rings)
+        and z_score >= float(min_z_score)
+        and abs(dr_med) >= float(min_abs_dr)
+    ):
+        sense = "CW" if dr_med > 0.0 else "ACW"
+    else:
+        sense = "UNKNOWN"
+
+    return SpiralSenseEstimate(
+        sense=sense,
+        dr_per_winding_signed=dr_med,
+        dr_per_winding_se=se,
+        z_score=z_score,
+        ring_agreement=agreement,
+        n_rings=n_rings,
+        n_samples=total_samples,
+        theta_span_rad=med_span,
+        max_harmonic=m_max,
+    )

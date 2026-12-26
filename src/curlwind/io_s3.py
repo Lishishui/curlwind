@@ -416,6 +416,159 @@ def load_lasagna_slab(
     )
 
 
+def _sample_coarse_channel_at_points(
+    vol: S3ZarrVolume,
+    target_shape: Tuple[int, int, int],
+    pz: np.ndarray,
+    py: np.ndarray,
+    px: np.ndarray,
+    decode_fn,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Sample a coarse Zarr channel directly at arbitrary target-grid (z, y, x) points.
+
+    Reads only overlapping coarse chunks and performs a single validity-weighted
+    trilinear interpolation directly at the query coordinates (avoiding dense
+    Cartesian upsampling).
+    """
+    tz, ty, tx = target_shape
+    cz, cy, cx = vol.shape
+    sz, sy, sx = cz / tz, cy / ty, cx / tx
+
+    # Cell-center mapping: u_ch = (u_t + 0.5) * (ch / target) - 0.5
+    uz = (pz.astype(np.float64) + 0.5) * sz - 0.5
+    uy = (py.astype(np.float64) + 0.5) * sy - 0.5
+    ux = (px.astype(np.float64) + 0.5) * sx - 0.5
+
+    cz0 = max(0, int(math.floor(float(uz.min()))) - 1)
+    cz1 = min(cz, int(math.ceil(float(uz.max()))) + 2)
+    cy0 = max(0, int(math.floor(float(uy.min()))) - 1)
+    cy1 = min(cy, int(math.ceil(float(uy.max()))) + 2)
+    cx0 = max(0, int(math.floor(float(ux.min()))) - 1)
+    cx1 = min(cx, int(math.ceil(float(ux.max()))) + 2)
+
+    raw = vol.read_box(cz0, cz1, cy0, cy1, cx0, cx1)
+    vals, valid = decode_fn(raw)
+    valid_f = valid.astype(np.float32)
+
+    coords = np.stack(
+        [
+            np.clip(uz - cz0, 0.0, vals.shape[0] - 1.0),
+            np.clip(uy - cy0, 0.0, vals.shape[1] - 1.0),
+            np.clip(ux - cx0, 0.0, vals.shape[2] - 1.0),
+        ],
+        axis=0,
+    )
+    num = map_coordinates(vals * valid_f, coords, order=1, mode="nearest")
+    den = map_coordinates(valid_f, coords, order=1, mode="nearest")
+    out_val = np.where(den > 1e-4, num / np.maximum(den, 1e-4), 0.0).astype(np.float32)
+    out_valid = den > 0.5
+    return out_val, out_valid
+
+
+def sample_lasagna_to_polar(
+    manifest_key_or_url: str,
+    target_shape_zyx: Tuple[int, int, int],
+    zs: np.ndarray,
+    cy: np.ndarray,
+    cx: np.ndarray,
+    thetas: np.ndarray,
+    rs: np.ndarray,
+    *,
+    cache_dir: Optional[Path] = None,
+    fallback_cache_dirs: Sequence[Path] = DEFAULT_FALLBACK_CACHES,
+    max_workers: int = 8,
+) -> Dict[str, np.ndarray]:
+    """Sample lasagna v2 channels directly onto a polar grid (Nz, Ntheta, Nr).
+
+    Avoids allocating a huge dense Cartesian upsampled slab when coarse lasagna
+    channels (e.g. 4x downsampled) cover a wide scroll diameter.
+    """
+    if manifest_key_or_url.startswith(("http://", "https://")):
+        manifest_url = manifest_key_or_url
+    else:
+        manifest_url = f"{DEFAULT_S3_BASE}/{manifest_key_or_url.lstrip('/')}"
+    parent_url = manifest_url.rsplit("/", 1)[0]
+
+    raw = fetch_url_bytes(
+        manifest_url, cache_dir=cache_dir, fallback_cache_dirs=fallback_cache_dirs
+    )
+    assert raw is not None
+    doc = json.loads(raw.decode("utf-8"))
+    if int(doc.get("version", 0)) != 2:
+        raise ValueError(f"Unsupported lasagna manifest version: {doc.get('version')}")
+
+    base_shape = tuple(int(v) for v in doc["base_shape_zyx"])
+    grad_scale = float(doc.get("grad_mag_encode_scale", 1000.0))
+    grad_factor = float(doc.get("grad_mag_factor", 1.0))
+    source_to_base = float(doc.get("source_to_base", 1.0))
+    target_to_base = (
+        0.5 * (base_shape[1] / target_shape_zyx[1] + base_shape[2] / target_shape_zyx[2])
+        * source_to_base
+    )
+
+    zs_a = np.asarray(zs, dtype=np.float64)
+    cy_a = np.asarray(cy, dtype=np.float64)
+    cx_a = np.asarray(cx, dtype=np.float64)
+    th_a = np.asarray(thetas, dtype=np.float64)
+    rs_a = np.asarray(rs, dtype=np.float64)
+    cos_t = np.cos(th_a)[None, :, None]
+    sin_t = np.sin(th_a)[None, :, None]
+    pz = np.broadcast_to(zs_a[:, None, None], (zs_a.size, th_a.size, rs_a.size))
+    py = cy_a[:, None, None] + rs_a[None, None, :] * sin_t
+    px = cx_a[:, None, None] + rs_a[None, None, :] * cos_t
+
+    groups = doc["groups"]
+
+    def _open(ch: str) -> S3ZarrVolume:
+        rel = groups[ch]["zarr"].strip("/")
+        return S3ZarrVolume(
+            f"{parent_url}/{rel}",
+            cache_dir=cache_dir,
+            fallback_cache_dirs=fallback_cache_dirs,
+            max_workers=max_workers,
+        )
+
+    cos_val, cos_ok = _sample_coarse_channel_at_points(
+        _open("cos"), target_shape_zyx, pz, py, px, decode_lasagna_unit
+    )
+    gm_val, gm_ok = _sample_coarse_channel_at_points(
+        _open("grad_mag"),
+        target_shape_zyx,
+        pz,
+        py,
+        px,
+        lambda a: decode_lasagna_grad_mag(
+            a,
+            grad_mag_factor=grad_factor,
+            grad_mag_encode_scale=grad_scale,
+            target_voxel_to_base_scale=target_to_base,
+        ),
+    )
+    nx_val, nx_ok = _sample_coarse_channel_at_points(
+        _open("nx"), target_shape_zyx, pz, py, px, decode_lasagna_unit
+    )
+    ny_val, ny_ok = _sample_coarse_channel_at_points(
+        _open("ny"), target_shape_zyx, pz, py, px, decode_lasagna_unit
+    )
+    norm_ok = nx_ok & ny_ok
+    mag = np.hypot(nx_val, ny_val)
+    good_mag = norm_ok & (mag > 0.15)
+    nx_n = np.where(good_mag, nx_val / np.maximum(mag, 1e-6), 0.0).astype(np.float32)
+    ny_n = np.where(good_mag, ny_val / np.maximum(mag, 1e-6), 0.0).astype(np.float32)
+    las_nr = (nx_n * cos_t + ny_n * sin_t).astype(np.float32)
+    las_nt = (-nx_n * sin_t + ny_n * cos_t).astype(np.float32)
+
+    return {
+        "cos": cos_val,
+        "cos_valid": cos_ok,
+        "grad_mag": gm_val,
+        "grad_valid": gm_ok,
+        "nr": las_nr,
+        "ntheta": las_nt,
+        "norm_valid": good_mag,
+    }
+
+
 @dataclass
 class Umbilicus:
     """Piecewise-linear scroll centerline interpolator (x, y as a function of z)."""
