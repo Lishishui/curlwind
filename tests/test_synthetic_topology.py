@@ -205,10 +205,21 @@ def test_dropout_merger_detected_and_split_cleanly() -> None:
 
 
 def test_split_sheet_spurious_peak_caught() -> None:
-    # Part A: In a tight stack, adaptive peak NMS rejects a lower spurious mid-gap peak cleanly.
+    # Part A: With min_sep_frac=0.55, adaptive peak NMS rejects a lower spurious mid-gap peak cleanly.
     slab, gt_radii = _make_synthetic_scroll(split_peak=(4, 18, 3))
-    cv = extract_ray_crossings(slab, modality="ct+m7")
-    assert cv.r_cross[4][18].size == 9
+    cv_nms = extract_ray_crossings(slab, modality="ct+m7", min_sep_frac=0.55)
+    assert cv_nms.r_cross[4][18].size == 9
+
+    # Part A2: Under default ct+m7 (min_sep_frac=0.40, resolving real 4-6 vx compressed wraps),
+    # an isolated mid-gap peak survives NMS and MUST be caught by Burgers loop closure!
+    cv_def = extract_ray_crossings(slab, modality="ct+m7")
+    if cv_def.r_cross[4][18].size == 10:
+        bf_def = compute_burgers_field(cv_def, w_theta=3, w_z=2)
+        assert float(bf_def.edge_confidence[4][18][3]) < 0.25
+        assert float(bf_def.edge_confidence[4][18][4]) < 0.25
+        cw_def = certify_and_split_rays(cv_def, bf_def, mode="curlwind", threshold=0.75)
+        ex_d, tot_d = _score_rays_exact_dw(cw_def, gt_radii)
+        assert ex_d == tot_d
 
     # Part B: When a spurious peak *survives* peak detection (e.g. wider gap or double-lumen),
     # Burgers loop closure flags the dangling peak and splits the ray cleanly to 100% accuracy.

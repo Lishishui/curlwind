@@ -23,6 +23,7 @@ from .io_s3 import (
     load_umbilicus,
 )
 from .polar import estimate_local_slopes, resample_to_polar
+from .streaming import extract_streaming
 from .topology import run_curlwind
 
 
@@ -66,14 +67,42 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     pad = 6
     z0_b = int(math.floor(z_vals.min())) - pad
     z1_b = int(math.ceil(z_vals.max())) + pad + 1
-    xs_b = cx[:, None] + np.array([args.r0, args.r1])[None, None, :] * np.cos(thetas)[None, :, None]
-    ys_b = cy[:, None] + np.array([args.r0, args.r1])[None, None, :] * np.sin(thetas)[None, :, None]
+    xs_b = cx[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.cos(thetas)[None, :, None]
+    ys_b = cy[:, None, None] + np.array([args.r0, args.r1])[None, None, :] * np.sin(thetas)[None, :, None]
     y0_b = int(math.floor(ys_b.min())) - pad
     y1_b = int(math.ceil(ys_b.max())) + pad + 1
     x0_b = int(math.floor(xs_b.min())) - pad
     x1_b = int(math.ceil(xs_b.max())) + pad + 1
 
     ct_vol = S3ZarrVolume(args.ct)
+    if int(getattr(args, "tile_z", 0)) > 0:
+        m7_vol = S3ZarrVolume(args.m7) if args.m7 else None
+        _, summary = extract_streaming(
+            ct_vol,
+            umb,
+            z_values=z_vals,
+            theta_start=args.theta0,
+            theta_end=args.theta1,
+            dtheta=args.dtheta,
+            r_start=args.r0,
+            r_end=args.r1,
+            dr=args.dr,
+            m7_source=m7_vol,
+            lasagna_manifest=args.lasagna,
+            modality=args.modality,
+            lasagna_cos_sign=args.lasagna_cos_sign,
+            full_circle=args.full_circle,
+            tile_z_samples=int(args.tile_z),
+            overlap_z_samples=(int(args.overlap_z) if args.overlap_z > 0 else None),
+            threshold=args.threshold,
+            coord_scale=args.coord_scale,
+            max_rays_per_shard=args.max_rays_per_shard,
+            output_dir=args.out,
+            source_extra_metadata={"ct": args.ct},
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
     ct_box = ct_vol.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
     m7_box = None
     las = None
@@ -172,6 +201,8 @@ def main() -> int:
     p_ext.add_argument("--threshold", type=float, default=0.75)
     p_ext.add_argument("--coord-scale", type=float, default=1.0)
     p_ext.add_argument("--max-rays-per-shard", type=int, default=None)
+    p_ext.add_argument("--tile-z", type=int, default=0, help="Enable constant-memory axial-tiled streaming with given z-samples per tile.")
+    p_ext.add_argument("--overlap-z", type=int, default=0, help="Overlap z-samples between tiles (default: max(2*w_z, 4)).")
     p_ext.add_argument("--out", required=True, help="Output directory for store and pcls.json.")
     p_ext.set_defaults(func=_cmd_extract)
 

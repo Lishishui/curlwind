@@ -1,6 +1,6 @@
 """curlwind: Topological loop-closure relative-winding constraint generator."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .detector import (
     CrossingVolume,
@@ -21,6 +21,7 @@ from .io_s3 import (
     transform_umbilicus_points,
 )
 from .polar import PolarSlab, estimate_local_slopes, resample_to_polar
+from .streaming import extract_streaming
 from .topology import (
     CertifiedRay,
     SameWindingTrack,
@@ -54,6 +55,7 @@ __all__ = [
     "build_same_winding_pairs",
     "extract_same_winding_tracks",
     "run_curlwind",
+    "extract_streaming",
     "export_winding_inference_crossings",
     "verify_winding_inference_store",
     "export_vc3d_point_collections",

@@ -287,7 +287,7 @@ def extract_ray_crossings(
     lasagna_cos_sign: float = 1.0,
     min_height: Optional[float] = None,
     min_prominence: Optional[float] = None,
-    min_sep_frac: float = 0.55,
+    min_sep_frac: Optional[float] = None,
     min_period_vx: float = 5.0,
     max_period_vx: float = 28.0,
     ct_window_vx: float = 18.0,
@@ -308,6 +308,10 @@ def extract_ray_crossings(
         min_height = 0.28 if mod == "ct+m7" else (0.58 if mod == "ct+lasagna" else 0.56)
     if min_prominence is None:
         min_prominence = 0.08 if mod == "ct+m7" else (0.12 if mod == "ct+lasagna" else 0.14)
+    if min_sep_frac is None:
+        # ct+m7 resolves tightly compressed wraps (e.g. PHerc0139 R1) at 0.40 * d;
+        # keep 0.55 * d on ct+lasagna / ct-only to prevent double-counting thick ridges.
+        min_sep_frac = 0.40 if mod == "ct+m7" else 0.55
 
     Nz, Nt, Nr = slab.shape
     r_cross: List[List[np.ndarray]] = []

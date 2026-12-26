@@ -1,4 +1,4 @@
-"""Generate 5 high-DPI real-data figures for curlwind README and submission."""
+"""Generate 6 high-DPI real-data figures for curlwind README and submission."""
 
 from __future__ import annotations
 
@@ -234,8 +234,9 @@ def fig2_pherc0139_benchmarks(res):
     ax.set_xlabel("Predicted winding separation Δw")
     ax.set_ylabel("Accuracy within 0.5 wraps (%)")
     ax.set_xticks(spans)
-    ax.set_ylim(42, 102)
-    ax.legend(ncol=2, fontsize=7.0, loc="lower left")
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_ylim(0, 124)
+    ax.legend(ncol=2, fontsize=6.6, loc="upper center", framealpha=0.94, facecolor="white")
 
     # Panel (b): Precision-Coverage trade-off (threshold sweep)
     ax = axes[1]
@@ -299,18 +300,18 @@ def fig2_pherc0139_benchmarks(res):
             h = bar.get_height()
             ax.text(bar.get_x() + bar.get_width() / 2, h + 0.012, f"{h:.2f}",
                     ha="center", va="bottom", fontsize=7.5, fontweight="bold")
-    # Annotate Burgers precision in-plot
-    ax.text(0.5, 0.91,
+    # Annotate Burgers precision in-plot (upper-right open space, leaving bars uncovered)
+    ax.text(0.97, 0.95,
             f"Burgers+CT ghost precision:\nR2 = {r2['defect_detection']['burgers_flagged_precision_pct']:.1f}%  |  "
             f"R1 = {r1['defect_detection']['burgers_flagged_precision_pct']:.1f}%",
-            transform=ax.transAxes, ha="center", va="top", fontsize=7.8,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#ecfdf5", edgecolor=C_CW, lw=0.9))
+            transform=ax.transAxes, ha="right", va="top", fontsize=7.3,
+            bbox=dict(boxstyle="round,pad=0.32", facecolor="#ecfdf5", edgecolor=C_CW, lw=0.9))
     ax.set_title("(c) Blind Defect Detection (No Ground Truth)")
     ax.set_xticks(x)
     ax.set_xticklabels(cats)
     ax.set_ylabel("AUROC ↑")
-    ax.set_ylim(0.35, 1.02)
-    ax.legend(fontsize=7.3, loc="lower right")
+    ax.set_ylim(0.35, 1.05)
+    ax.legend(fontsize=7.0, loc="upper left", framealpha=0.92, facecolor="white")
 
     fig.suptitle("PHerc0139 Quantitative Ablations (ct+m7, Real Ground-Truth Wraps w025–w030)",
                  fontsize=12.0, fontweight="bold")
@@ -704,6 +705,96 @@ def fig5_generalization_pherc0211_0332(res):
     plt.close(fig)
 
 
+def fig6_streaming_1024_gpu(res: dict) -> None:
+    """1,024-slice constant-memory streaming profile + RTX 4060 PyTorch GPU spiral-fitting."""
+    st = res.get("pherc0139_1024sl_streaming")
+    gpu = res.get("gpu_spiral_fitting")
+    if not st or not gpu:
+        print("Skipping fig6 (missing streaming or GPU results)")
+        return
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 4.9), constrained_layout=True)
+
+    # Panel (a): Axial coverage & ray density across all 1,024 slices (z=4400..5424)
+    ax = axes[0]
+    ss = st["streaming_stats"]
+    zs = np.arange(4400, 5424, 4, dtype=np.float64)
+    per_z_r = np.asarray(st["per_z_rays"], dtype=np.float64)
+    per_z_x = np.asarray(st["per_z_crossings"], dtype=np.float64)
+    ax.plot(zs, per_z_r, color=C_CW, lw=1.6, label="Certified sub-rays / slice")
+    ax2 = ax.twinx()
+    ax2.plot(zs, per_z_x, color=C_GT, lw=1.2, alpha=0.75, label="Crossings / slice")
+    ax2.set_ylabel("Certified crossings / slice", color=C_GT, fontsize=9.0)
+    ax2.tick_params(axis="y", labelcolor=C_GT)
+    ax.set_xlabel("Volume z slice (PHerc0139, 9.59 mm tall)")
+    ax.set_ylabel("Certified sub-rays / slice", color=C_CW, fontsize=9.0)
+    ax.tick_params(axis="y", labelcolor=C_CW)
+    ax.set_ylim(120, 326)
+    ax2.set_ylim(660, 1265)
+    ax.set_title(
+        f"(a) 1,024-Slice Streaming ({ss['num_tiles']} tiles, {st['num_shards']} shards)\n"
+        f"{ss['n_certified_rays']:,} rays | zero-curl {ss['zero_curl_edge_pct']:.1f}%"
+    )
+    ax.text(
+        0.03, 0.03,
+        f"Exact Δw={st['gt_score']['exact_int_pct']:.1f}% | "
+        f"{ss['rays_per_sec']:.0f} rays/s\nvilla store valid={ss['villa_store_verification']['valid']}",
+        transform=ax.transAxes, fontsize=7.5, zorder=10,
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor=C_CW, alpha=0.94),
+    )
+
+    # Panel (b): Bounded O(1) per-tile WorkingSetSize & Peak RSS
+    ax = axes[1]
+    ws = ss.get("tile_ws_mb") or []
+    t_idx = np.arange(1, len(ws) + 1)
+    ax.plot(t_idx, ws, marker="o", ms=5, color=C_CW, lw=1.8, label="Per-tile working set")
+    ax.axhline(st["peak_rss_mb"], color=C_DEF, linestyle="--", lw=1.4, label=f"Process Peak RSS ({st['peak_rss_mb']:.0f} MiB)")
+    ax.set_xlabel("Streaming tile index (tile_z=32, overlap=4)")
+    ax.set_ylabel("Memory (MiB)")
+    ax.set_ylim(0, max(st["peak_rss_mb"], max(ws) if ws else 100.0) * 1.25)
+    ax.set_title("(b) Constant-Memory O(1) Tile Footprint")
+    ax.legend(loc="lower right", frameon=True, facecolor="white")
+
+    # Panel (c): RTX 4060 PyTorch GPU spiral-fitting MAE across all 4 native v1 stores
+    ax = axes[2]
+    keys = [
+        ("pherc0139_r2_pinch", "PHerc0139\nR2 pinch", "store_plus_same_winding"),
+        ("pherc0139_r1_compressed", "PHerc0139\nR1 comp.", "store_plus_same_winding"),
+        ("pherc1667_lasagna", "PHerc1667\nlasagna", "store_plus_same_winding"),
+        ("pherc0139_1024sl_streaming", "PHerc0139\n1,024 sl", "store_plus_pcls_same_winding"),
+    ]
+    labels, rad_vals, full_vals = [], [], []
+    for k, lbl, full_k in keys:
+        if k in gpu:
+            labels.append(lbl)
+            rad_vals.append(gpu[k]["radial_only_store"]["mae_wraps"])
+            full_vals.append(gpu[k][full_k]["mae_wraps"])
+    x = np.arange(len(labels))
+    w = 0.36
+    b1 = ax.bar(x - w / 2, rad_vals, width=w, color=C_RAW, edgecolor="#111827", lw=0.5, label="v1 store (radial only)")
+    b2 = ax.bar(x + w / 2, full_vals, width=w, color=C_CW, edgecolor="#111827", lw=0.5, label="v1 store + Δw=0 chains")
+    for bar in b1:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=7.0)
+    for bar in b2:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=7.4, fontweight="bold")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.4)
+    ax.set_ylabel("Held-out GT MAE (wraps) ↓")
+    dev_lbl = gpu[keys[0][0]]["radial_only_store"]["gpu_name"] if keys[0][0] in gpu else "GPU"
+    ax.set_title(f"(c) Native v1 Store → PyTorch Huber Fit\n({dev_lbl})")
+    ax.set_ylim(0, max(rad_vals + full_vals) * 1.25)
+    ax.legend(loc="upper right", frameon=True, facecolor="white")
+
+    fig.suptitle(
+        "curlwind v0.3.0 — 1,024-Slice Multi-Shard Streaming & Real RTX 4060 PyTorch spiral-fitting Validation",
+        fontsize=12.0, fontweight="bold",
+    )
+    fig.savefig(FIG_DIR / "fig6_streaming_1024_gpu.png")
+    plt.close(fig)
+
+
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     res = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
@@ -719,7 +810,9 @@ def main() -> None:
     fig4_downstream_winding_fit(res, ct139, m7139, meshes139)
     print("Generating fig5...")
     fig5_generalization_pherc0211_0332(res)
-    print(f"All 5 figures saved to {FIG_DIR}")
+    print("Generating fig6...")
+    fig6_streaming_1024_gpu(res)
+    print(f"All 6 figures saved to {FIG_DIR}")
 
 
 if __name__ == "__main__":

@@ -741,18 +741,27 @@ def extract_same_winding_tracks(
     tracks: List[SameWindingTrack] = []
 
     def _node_clean(iz: int, it: int, k: int) -> Tuple[bool, float]:
-        ec = burgers.edge_confidence[iz][it]
-        if ec.size == 0:
+        # Tangential Δw=0 chains depend only on topological loop closure (not radial CT-ghost gap flags).
+        et = burgers.edge_topology_only[iz][it]
+        if et.size == 0:
             return False, 0.0
         scores = []
         if k > 0:
-            if burgers.has_burgers_1step[iz][it][k - 1] or burgers.has_burgers_multi[iz][it][k - 1]:
+            if (
+                burgers.has_burgers_1step[iz][it][k - 1]
+                or burgers.has_burgers_multi[iz][it][k - 1]
+                or burgers.has_corner_defect[iz][it][k - 1]
+            ):
                 return False, 0.0
-            scores.append(float(ec[k - 1]))
-        if k < ec.size:
-            if burgers.has_burgers_1step[iz][it][k] or burgers.has_burgers_multi[iz][it][k]:
+            scores.append(float(et[k - 1]))
+        if k < et.size:
+            if (
+                burgers.has_burgers_1step[iz][it][k]
+                or burgers.has_burgers_multi[iz][it][k]
+                or burgers.has_corner_defect[iz][it][k]
+            ):
                 return False, 0.0
-            scores.append(float(ec[k]))
+            scores.append(float(et[k]))
         c_min = min(scores)
         return (c_min >= threshold), c_min
 
@@ -849,8 +858,9 @@ def build_same_winding_pairs(
     def _ok(iz: int, it: int, k: int) -> bool:
         if not certified:
             return True
-        ec = burgers.edge_confidence[iz][it]
-        if ec.size == 0:
+        # Decouple tangential Δw=0 same-winding chains from inter-wrap radial CT ghost flags
+        et = burgers.edge_topology_only[iz][it]
+        if et.size == 0:
             return False
         cs = []
         if k > 0:
@@ -858,19 +868,17 @@ def build_same_winding_pairs(
                 burgers.has_burgers_1step[iz][it][k - 1]
                 or burgers.has_burgers_multi[iz][it][k - 1]
                 or burgers.has_corner_defect[iz][it][k - 1]
-                or burgers.has_ct_ghost[iz][it][k - 1]
             ):
                 return False
-            cs.append(float(ec[k - 1]))
-        if k < ec.size:
+            cs.append(float(et[k - 1]))
+        if k < et.size:
             if (
                 burgers.has_burgers_1step[iz][it][k]
                 or burgers.has_burgers_multi[iz][it][k]
                 or burgers.has_corner_defect[iz][it][k]
-                or burgers.has_ct_ghost[iz][it][k]
             ):
                 return False
-            cs.append(float(ec[k]))
+            cs.append(float(et[k]))
         return min(cs) >= threshold
 
     # Walk maximal theta chains
