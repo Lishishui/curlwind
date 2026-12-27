@@ -145,6 +145,7 @@ def extract_streaming(
     box_pad: int = 6,
     source_origin_zyx: Tuple[int, int, int] = (0, 0, 0),
     source_extra_metadata: Optional[Dict[str, Any]] = None,
+    verbose: bool = False,
 ) -> Tuple[List[CertifiedRay], Dict[str, Any]]:
     """Stream overlapping polar Z tiles with exact 3D Burgers boundary ownership.
 
@@ -196,6 +197,11 @@ def extract_streaming(
 
     for t_idx, (t0, t1, core0, core1) in enumerate(tile_plan):
         z_tile = zs[t0:t1]
+        if verbose:
+            print(
+                f"[tile {t_idx + 1}/{len(tile_plan)}] z=[{z_tile[0]:.0f}..{z_tile[-1]:.0f}] reading CT/lasagna...",
+                flush=True,
+            )
         t_io0 = time.perf_counter()
         if ct_is_arr:
             assert isinstance(ct_source, np.ndarray)
@@ -220,7 +226,13 @@ def extract_streaming(
             y1_b = int(math.ceil(ys_b.max())) + box_pad + 1
             x0_b = int(math.floor(xs_b.min())) - box_pad
             x1_b = int(math.ceil(xs_b.max())) + box_pad + 1
-            ct_box = ct_source.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
+            if verbose and isinstance(ct_source, S3ZarrVolume):
+                ct_box = ct_source.read_box(
+                    z0_b, z1_b, y0_b, y1_b, x0_b, x1_b,
+                    progress_label=f"tile {t_idx + 1}/{len(tile_plan)} CT",
+                )
+            else:
+                ct_box = ct_source.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
             origin_zyx = (z0_b, y0_b, x0_b)
             m7_box = None
             if m7_source is not None:
@@ -232,7 +244,8 @@ def extract_streaming(
                 las_polar = sample_lasagna_to_polar(
                     lasagna_manifest, ct_source.shape, z_tile, cy_t, cx_t, thetas, rs
                 )
-        io_s += time.perf_counter() - t_io0
+        dt_io = time.perf_counter() - t_io0
+        io_s += dt_io
 
         t_sv0 = time.perf_counter()
         slab = resample_to_polar(
@@ -320,11 +333,18 @@ def extract_streaming(
             if sp_t.shape[0] > 0:
                 same_pair_chunks.append(sp_t.astype(np.float32, copy=False))
                 n_same_pairs_raw += int(sp_t.shape[0])
-        solve_s += time.perf_counter() - t_sv0
+        dt_sv = time.perf_counter() - t_sv0
+        solve_s += dt_sv
 
         ws_now = _get_ws_mb()
         if ws_now > 0.0:
             tile_ws_mb.append(round(ws_now, 1))
+        if verbose:
+            print(
+                f"[tile {t_idx + 1}/{len(tile_plan)}] done: io={dt_io:.1f}s solve={dt_sv:.1f}s "
+                f"rays={len(all_rays)} ws={ws_now:.0f} MiB",
+                flush=True,
+            )
 
         del slab, cv, bf, rays_t
         if collect_gc:

@@ -230,7 +230,17 @@ class S3ZarrVolume:
             raise ValueError(f"Chunk {url} decoded to {arr.size} elements, expected {expected}")
         return arr.reshape(c_shape)
 
-    def read_box(self, z0: int, z1: int, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+    def read_box(
+        self,
+        z0: int,
+        z1: int,
+        y0: int,
+        y1: int,
+        x0: int,
+        x1: int,
+        *,
+        progress_label: Optional[str] = None,
+    ) -> np.ndarray:
         """Read half-open box [z0:z1, y0:y1, x0:x1], fill-padding out-of-bounds."""
         Z, Y, X = self.shape
         cz_s, cy_s, cx_s = self.chunks
@@ -249,16 +259,15 @@ class S3ZarrVolume:
             for cx in range(vx0 // cx_s, (vx1 - 1) // cx_s + 1)
         ]
 
+        total = len(coords)
+        show_prog = progress_label is not None and total >= 200
+        t0 = time.monotonic()
+
         def _fetch(triple: Tuple[int, int, int]):
             return triple, self._read_chunk(*triple)
 
-        if len(coords) <= 1 or self.max_workers <= 1:
-            results = [_fetch(c) for c in coords]
-        else:
-            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(coords))) as ex:
-                results = list(ex.map(_fetch, coords))
-
-        for (cz, cy, cx), chunk in results:
+        def _place(triple: Tuple[int, int, int], chunk: np.ndarray) -> None:
+            cz, cy, cx = triple
             gz0, gy0, gx0 = cz * cz_s, cy * cy_s, cx * cx_s
             gz1, gy1, gx1 = gz0 + cz_s, gy0 + cy_s, gx0 + cx_s
             iz0, iz1 = max(vz0, gz0), min(vz1, gz1)
@@ -267,6 +276,19 @@ class S3ZarrVolume:
             out[iz0 - z0 : iz1 - z0, iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = chunk[
                 iz0 - gz0 : iz1 - gz0, iy0 - gy0 : iy1 - gy0, ix0 - gx0 : ix1 - gx0
             ]
+
+        if total <= 1 or self.max_workers <= 1:
+            for done, c in enumerate(coords, 1):
+                triple, chunk = _fetch(c)
+                _place(triple, chunk)
+                if show_prog and (done % 500 == 0 or done == total):
+                    print(f"  [{progress_label}] chunks {done}/{total} ({time.monotonic() - t0:.1f}s)", flush=True)
+        else:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, total)) as ex:
+                for done, (triple, chunk) in enumerate(ex.map(_fetch, coords), 1):
+                    _place(triple, chunk)
+                    if show_prog and (done % 500 == 0 or done == total):
+                        print(f"  [{progress_label}] chunks {done}/{total} ({time.monotonic() - t0:.1f}s)", flush=True)
         return out
 
 

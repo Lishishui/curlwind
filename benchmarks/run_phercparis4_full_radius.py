@@ -220,7 +220,7 @@ def main() -> int:
     ap.add_argument("--skip-extract", action="store_true", help="Reuse existing --out-store if already built.")
     ap.add_argument("--tile-z", type=int, default=TILE_Z_SAMPLES, help="Axial z-samples per streaming tile.")
     ap.add_argument("--overlap-z", type=int, default=OVERLAP_Z_SAMPLES, help="Axial overlap z-samples between tiles.")
-    ap.add_argument("--max-workers", type=int, default=16)
+    ap.add_argument("--max-workers", type=int, default=32)
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -263,6 +263,7 @@ def main() -> int:
             overlap_z_samples=args.overlap_z,
             box_pad=BOX_PAD,
             threshold=THRESHOLD,
+            verbose=True,
             min_crossings=2,
             include_same_winding=False,
             export_same_winding_pairs=False,
