@@ -149,3 +149,76 @@ def test_resample_to_polar_per_z_matches_full_3d_map_coordinates():
     assert np.allclose(slab.ct, ref, atol=1e-5)
     assert np.all(slab.ct[0] == 0.0)
     assert np.all(slab.ct[-1] == 0.0)
+
+
+def test_local_zarr_volume_and_sample_lasagna_to_polar(tmp_path: Path, monkeypatch):
+    from curlwind.io_s3 import S3ZarrVolume, sample_lasagna_to_polar
+
+    # Ensure zero network calls occur when reading local Zarr v2 lasagna stores.
+    import curlwind.io_s3 as io_mod
+
+    def _no_network(*_a, **_kw):
+        raise AssertionError("fetch_url_bytes must not be called for local Zarr v2 dirs")
+
+    monkeypatch.setattr(io_mod, "fetch_url_bytes", _no_network)
+
+    def _write_local_zarr(zdir: Path, arr_u8: np.ndarray) -> None:
+        zdir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "shape": list(arr_u8.shape),
+            "chunks": list(arr_u8.shape),
+            "dtype": "|u1",
+            "fill_value": 0,
+            "order": "C",
+            "filters": None,
+            "dimension_separator": "/",
+            "compressor": None,
+            "zarr_format": 2,
+        }
+        (zdir / ".zarray").write_text(json.dumps(meta), encoding="utf-8")
+        cp = zdir / "0" / "0" / "0"
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_bytes(np.ascontiguousarray(arr_u8).tobytes())
+
+    shape = (8, 16, 16)
+    _write_local_zarr(tmp_path / "cos.ome.zarr" / "0", np.full(shape, 255, dtype=np.uint8))      # decoded = +1.0
+    _write_local_zarr(tmp_path / "grad_mag.ome.zarr" / "0", np.full(shape, 100, dtype=np.uint8)) # 100 * 0.25/1000 * 1.0 = 0.025
+    _write_local_zarr(tmp_path / "nx.ome.zarr" / "0", np.full(shape, 255, dtype=np.uint8))       # +1.0
+    _write_local_zarr(tmp_path / "ny.ome.zarr" / "0", np.full(shape, 128, dtype=np.uint8))       # 0.0
+
+    manifest = {
+        "version": 2,
+        "source_to_base": 1.0,
+        "grad_mag_encode_scale": 1000.0,
+        "grad_mag_factor": 0.25,
+        "base_shape_zyx": list(shape),
+        "groups": {
+            "cos": {"zarr": "cos.ome.zarr/0", "scaledown": 0, "channels": ["cos"]},
+            "grad_mag": {"zarr": "grad_mag.ome.zarr/0", "scaledown": 0, "channels": ["grad_mag"]},
+            "nx": {"zarr": "nx.ome.zarr/0", "scaledown": 0, "channels": ["nx"]},
+            "ny": {"zarr": "ny.ome.zarr/0", "scaledown": 0, "channels": ["ny"]},
+        },
+    }
+    mp = tmp_path / "local.lasagna.json"
+    mp.write_text(json.dumps(manifest), encoding="utf-8")
+
+    vol = S3ZarrVolume(str(tmp_path / "cos.ome.zarr" / "0"))
+    box = vol.read_box(0, 4, 0, 4, 0, 4)
+    assert box.shape == (4, 4, 4)
+    assert np.all(box == 255)
+
+    res = sample_lasagna_to_polar(
+        str(mp),
+        shape,
+        zs=np.array([2.0, 4.0]),
+        cy=np.array([8.0, 8.0]),
+        cx=np.array([8.0, 8.0]),
+        thetas=np.array([0.0]),
+        rs=np.array([2.0, 4.0]),
+    )
+    assert np.all(res["cos_valid"])
+    assert np.allclose(res["cos"], 1.0, atol=1e-5)
+    assert np.allclose(res["grad_mag"], 0.025, atol=1e-5)
+    assert np.all(res["norm_valid"])
+    assert np.allclose(res["nr"], 1.0, atol=1e-5)
+    assert np.allclose(res["ntheta"], 0.0, atol=1e-5)

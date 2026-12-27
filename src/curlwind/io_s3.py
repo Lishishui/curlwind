@@ -158,21 +158,30 @@ class S3ZarrVolume:
         max_workers: int = 8,
         timeout: float = 30.0,
     ) -> None:
-        if prefix_or_url.startswith(("http://", "https://")):
-            self.base_url = prefix_or_url.rstrip("/")
+        local_dir = None if prefix_or_url.startswith(("http://", "https://")) else Path(prefix_or_url)
+        if local_dir is not None and local_dir.is_dir():
+            self.local_root: Optional[Path] = local_dir.resolve()
+            self.base_url = str(self.local_root)
         else:
-            self.base_url = f"{DEFAULT_S3_BASE}/{prefix_or_url.strip('/')}"
+            self.local_root = None
+            if prefix_or_url.startswith(("http://", "https://")):
+                self.base_url = prefix_or_url.rstrip("/")
+            else:
+                self.base_url = f"{DEFAULT_S3_BASE}/{prefix_or_url.strip('/')}"
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
         self.fallback_cache_dirs = tuple(Path(p) for p in fallback_cache_dirs)
         self.max_workers = int(max_workers)
         self.timeout = float(timeout)
 
-        meta_bytes = fetch_url_bytes(
-            f"{self.base_url}/.zarray",
-            cache_dir=self.cache_dir,
-            fallback_cache_dirs=self.fallback_cache_dirs,
-            timeout=self.timeout,
-        )
+        if self.local_root is not None:
+            meta_bytes = (self.local_root / ".zarray").read_bytes()
+        else:
+            meta_bytes = fetch_url_bytes(
+                f"{self.base_url}/.zarray",
+                cache_dir=self.cache_dir,
+                fallback_cache_dirs=self.fallback_cache_dirs,
+                timeout=self.timeout,
+            )
         assert meta_bytes is not None
         self.meta = json.loads(meta_bytes.decode("utf-8"))
         if self.meta.get("zarr_format") != 2:
@@ -196,14 +205,18 @@ class S3ZarrVolume:
 
     def _read_chunk(self, cz: int, cy: int, cx: int) -> np.ndarray:
         c_shape = self.chunks
-        url = f"{self.base_url}/{self._chunk_key(cz, cy, cx)}"
-        raw = fetch_url_bytes(
-            url,
-            cache_dir=self.cache_dir,
-            fallback_cache_dirs=self.fallback_cache_dirs,
-            timeout=self.timeout,
-            allow_404=True,
-        )
+        if self.local_root is not None:
+            p = self.local_root / self._chunk_key(cz, cy, cx)
+            raw = p.read_bytes() if p.is_file() else None
+        else:
+            url = f"{self.base_url}/{self._chunk_key(cz, cy, cx)}"
+            raw = fetch_url_bytes(
+                url,
+                cache_dir=self.cache_dir,
+                fallback_cache_dirs=self.fallback_cache_dirs,
+                timeout=self.timeout,
+                allow_404=True,
+            )
         if raw is None:
             return np.full(c_shape, self.fill_value, dtype=self.dtype)
         buf = raw
