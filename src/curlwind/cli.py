@@ -202,6 +202,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         max_total_rays=args.max_total_rays,
         max_rays_per_shard=args.max_rays_per_shard,
         seed=args.seed,
+        z_range=tuple(args.z_range) if args.z_range is not None else None,
         z_to_umbilicus_yx=z_fn,
     )
     print(json.dumps(report, indent=2))
@@ -258,6 +259,7 @@ def main() -> int:
     p_mrg.add_argument("--max-rays-per-store", type=int, default=None)
     p_mrg.add_argument("--max-total-rays", type=int, default=None)
     p_mrg.add_argument("--max-rays-per-shard", type=int, default=None)
+    p_mrg.add_argument("--z-range", nargs=2, type=float, default=None, metavar=("Z0", "Z1"), help="Optional [Z0, Z1) axial filter applied before balancing/weighting.")
     p_mrg.add_argument("--seed", type=int, default=0)
     p_mrg.add_argument("--umbilicus", default=None)
     p_mrg.add_argument("--transform", default=None)

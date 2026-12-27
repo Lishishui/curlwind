@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -69,6 +70,18 @@ CONDITIONS: Dict[str, Dict[str, Any]] = {
         "input_use_winding_inference": True,
         "store_rel": "stores/merged_50_50",
     },
+    "curlwind_full_r": {
+        "dense_spacing_mode": "winding_model",
+        "input_use_gradient_magnitude": False,
+        "input_use_winding_inference": True,
+        "store_rel": "stores/curlwind_full_r",
+    },
+    "merged_full_r_50_50": {
+        "dense_spacing_mode": "winding_model",
+        "input_use_gradient_magnitude": False,
+        "input_use_winding_inference": True,
+        "store_rel": "stores/merged_full_r_50_50",
+    },
 }
 
 
@@ -88,7 +101,7 @@ def store_vcobj_path() -> Path:
     return DATA_ROOT / "phercparis4_outer_shell.vcobj"
 
 
-def cmd_prepare(_args: argparse.Namespace) -> None:
+def cmd_prepare(args: argparse.Namespace) -> None:
     sys.path.insert(0, str(VILLA_DIR))
     from vc_object_store import ObjectStore
 
@@ -125,10 +138,15 @@ def cmd_prepare(_args: argparse.Namespace) -> None:
         for o in objs:
             print(" ", o.get("uuid"), o.get("tags"), o.get("meta", {}).get("coordinates"))
 
-    # Write all 4 schema_version=1 manifests
+    # Write schema_version=1 manifests for requested or available conditions
     las_manifest = str(DATA_ROOT / "lasagna" / LASAGNA_MANIFEST_NAME)
     umb_path = str(DATA_ROOT / "umbilicus.json")
-    for cond, spec in CONDITIONS.items():
+    selected = args.conditions if args.conditions else [
+        c for c, spec in CONDITIONS.items()
+        if spec["store_rel"] is None or (DATA_ROOT / spec["store_rel"] / "manifest.json").is_file()
+    ]
+    for cond in selected:
+        spec = CONDITIONS[cond]
         doc: Dict[str, Any] = {
             "schema_version": 1,
             "volume_uuid": VOLUME_UUID,
@@ -193,15 +211,46 @@ def build_config_overrides(cond: str, steps: int, seed: int, lr: float | None = 
     return overrides
 
 
+def _backup_run_artifacts(run_dir: Path, backup_root: Path, tag: str) -> None:
+    dst = backup_root / tag / run_dir.name
+    dst.mkdir(parents=True, exist_ok=True)
+    for fname in ("run_meta.json", "metrics.jsonl", "fit_spiral.log", "checkpoint_fitted.ckpt"):
+        src = run_dir / fname
+        if src.is_file():
+            shutil.copy2(src, dst / fname)
+    print(f"  Backed up {run_dir.name} -> {dst}", flush=True)
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     tag_root = RUNS_ROOT / args.tag
     tag_root.mkdir(parents=True, exist_ok=True)
     vcobj = store_vcobj_path()
+    backup_root = Path(args.backup_dir).resolve() if args.backup_dir else None
 
     for seed in args.seeds:
         for cond in args.conditions:
             run_dir = tag_root / f"{cond}_s{seed}"
             run_dir.mkdir(parents=True, exist_ok=True)
+            meta_file = run_dir / "run_meta.json"
+            ckpt_file = run_dir / "checkpoint_fitted.ckpt"
+
+            # Optional restore from backup dir if local run dir is empty
+            if args.resume and backup_root is not None and not (ckpt_file.is_file() and meta_file.is_file()):
+                bdir = backup_root / args.tag / run_dir.name
+                if (bdir / "checkpoint_fitted.ckpt").is_file() and (bdir / "run_meta.json").is_file():
+                    for fname in ("run_meta.json", "metrics.jsonl", "fit_spiral.log", "checkpoint_fitted.ckpt"):
+                        if (bdir / fname).is_file():
+                            shutil.copy2(bdir / fname, run_dir / fname)
+
+            if args.resume and ckpt_file.is_file() and meta_file.is_file():
+                try:
+                    prev = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if int(prev.get("returncode", -1)) == 0 and int(prev.get("steps", -1)) == int(args.steps):
+                        print(f"\n=== Skipping completed {cond} seed={seed} steps={args.steps} (--resume) ===", flush=True)
+                        continue
+                except Exception:
+                    pass
+
             metrics_path = run_dir / "metrics.jsonl"
             if metrics_path.exists():
                 metrics_path.unlink()
@@ -251,12 +300,14 @@ def cmd_run(args: argparse.Namespace) -> None:
                 "cmd": cmd,
                 "overrides": overrides,
             }
-            (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            meta_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             print(f"=== Done {cond} s={seed}: rc={rc} wall={wall:.2f}s ({wall / max(1, args.steps) * 1000:.2f} s/1k steps) ===", flush=True)
             if rc != 0:
                 tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
                 print("\n".join(tail))
                 raise SystemExit(rc)
+            if backup_root is not None:
+                _backup_run_artifacts(run_dir, backup_root, args.tag)
 
 
 def _build_umb_curve_xy(umb_path: Path):
@@ -430,11 +481,11 @@ def _eval_ckpt(
     }
 
 
-def _check_pcls_cpp_object_store() -> Dict[str, Any]:
+def _check_pcls_cpp_object_store(pcls_arg: str | None = None) -> Dict[str, Any]:
     """Verify curlwind's exported pcls.json ingests cleanly into compiled C++ vc_object_store."""
-    pcls_path = Path("/mnt/f/ai/test/curlwind/outputs/pherc0139_1024sl_streaming/pcls.json")
+    pcls_path = Path(pcls_arg) if pcls_arg else Path("/mnt/f/ai/test/curlwind/outputs/pherc0139_1024sl_streaming/pcls.json")
     if not pcls_path.is_file():
-        return {"checked": False, "reason": f"missing {pcls_path}"}
+        return {"checked": False, "reason": "skipped"}
     import tempfile
     from vc_object_store import ObjectStore
     with tempfile.TemporaryDirectory() as td:
@@ -448,7 +499,7 @@ def _check_pcls_cpp_object_store() -> Dict[str, Any]:
     probs = rep.get("problems") or []
     return {
         "checked": True,
-        "path": "outputs/pherc0139_1024sl_streaming/pcls.json",
+        "path": str(pcls_path),
         "ingested": int(rep.get("ingested", 0)),
         "num_problems": len(probs),
         "problems": probs[:5],
@@ -488,7 +539,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         ["git", "-C", str(VILLA_DIR.parent), "rev-parse", "HEAD"], text=True
     ).strip()
 
-    pcls_check = _check_pcls_cpp_object_store()
+    pcls_check = _check_pcls_cpp_object_store(args.pcls_path)
     print(f"C++ vc_object_store pcls.json check: {pcls_check}", flush=True)
 
     results: Dict[str, Any] = {
@@ -587,16 +638,20 @@ def cmd_eval(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("prepare")
+    p_prep = sub.add_parser("prepare")
+    p_prep.add_argument("--conditions", nargs="+", choices=list(CONDITIONS), default=None)
     p_run = sub.add_parser("run")
     p_run.add_argument("--conditions", nargs="+", choices=list(CONDITIONS), default=list(CONDITIONS))
     p_run.add_argument("--steps", type=int, required=True)
     p_run.add_argument("--seeds", nargs="+", type=int, default=[0])
     p_run.add_argument("--lr", type=float, default=None)
     p_run.add_argument("--tag", required=True)
+    p_run.add_argument("--resume", action="store_true", help="Skip (cond, seed) runs already completed with rc=0 and matching steps.")
+    p_run.add_argument("--backup-dir", type=str, default=None, help="Optional backup dir (e.g. Google Drive) to mirror completed run artifacts.")
     p_ev = sub.add_parser("eval")
     p_ev.add_argument("--tag", required=True)
     p_ev.add_argument("--out", required=True)
+    p_ev.add_argument("--pcls-path", type=str, default=None)
     args = ap.parse_args()
     if args.cmd == "prepare":
         cmd_prepare(args)

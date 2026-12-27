@@ -7,13 +7,19 @@ set -euo pipefail
 # Optional environment variables:
 #   VILLA_ROOT                  Install root on native Linux ext4 (default: /root/villa_p2)
 #   VILLA_COMMIT                Pinned ScrollPrize/villa SHA (default: 54e1f07...)
-#   CMAKE_BUILD_PARALLEL_LEVEL  Parallel C++ compiler jobs (default: 2; safe for 8 GiB WSL2 VMs)
+#   CMAKE_BUILD_PARALLEL_LEVEL  Parallel C++ compiler jobs (default: nproc on Colab, 2 on WSL2/laptops)
 #   UV_DEFAULT_INDEX            Optional PyPI mirror URL
 #   UV_PYTORCH_INDEX            Optional PyTorch cu128 wheel index URL
 #   UV_PYTHON_INSTALL_MIRROR    Optional python-build-standalone mirror URL
 VILLA_ROOT="${VILLA_ROOT:-/root/villa_p2}"
 VILLA_COMMIT="${VILLA_COMMIT:-54e1f07ad8097953035351f4b1db834ee1d59c99}"
-BUILD_JOBS="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+if [ -n "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
+  BUILD_JOBS="${CMAKE_BUILD_PARALLEL_LEVEL}"
+elif [ -n "${COLAB_RELEASE_TAG:-}" ]; then
+  BUILD_JOBS="$(nproc)"
+else
+  BUILD_JOBS="2"
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 echo "=== [1/4] Installing Ubuntu C++ build prerequisites ==="
@@ -21,9 +27,31 @@ apt-get update
 apt-get install -y \
   build-essential cmake ninja-build pkg-config git curl \
   libboost-dev libconcurrentqueue-dev nlohmann-json3-dev libsqlite3-dev \
-  libssl-dev libcurl4-openssl-dev zlib1g-dev libblosc-dev libblosc2-dev \
+  libssl-dev libcurl4-openssl-dev zlib1g-dev libblosc-dev \
   liblz4-dev libzstd-dev libopencv-dev libtiff-dev libpng-dev libjpeg-dev \
   python3-dev python3-venv python3-pip
+
+if apt-cache show libblosc2-dev >/dev/null 2>&1; then
+  apt-get install -y libblosc2-dev || true
+fi
+
+export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}"
+if ! pkg-config --atleast-version=2.13 blosc2 2>/dev/null; then
+  echo "=== Building c-blosc2 v2.15.2 into /usr/local (missing or < 2.13) ==="
+  BLOSC2_SRC="/tmp/c-blosc2-src"
+  BLOSC2_BLD="/tmp/c-blosc2-build"
+  rm -rf "${BLOSC2_SRC}" "${BLOSC2_BLD}"
+  git clone --depth 1 --branch v2.15.2 https://github.com/Blosc/c-blosc2.git "${BLOSC2_SRC}"
+  cmake -S "${BLOSC2_SRC}" -B "${BLOSC2_BLD}" -G Ninja \
+    -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_EXAMPLES=OFF \
+    -DPREFER_EXTERNAL_ZLIB=ON -DPREFER_EXTERNAL_ZSTD=ON -DPREFER_EXTERNAL_LZ4=ON \
+    -DCMAKE_INSTALL_PREFIX=/usr/local
+  cmake --build "${BLOSC2_BLD}" -j"${BUILD_JOBS}"
+  cmake --install "${BLOSC2_BLD}"
+  ldconfig
+  rm -rf "${BLOSC2_SRC}" "${BLOSC2_BLD}"
+fi
+pkg-config --modversion blosc2
 
 echo "=== [2/4] Ensuring uv is installed ==="
 if ! command -v uv >/dev/null 2>&1; then

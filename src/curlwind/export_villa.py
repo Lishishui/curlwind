@@ -451,6 +451,7 @@ def merge_winding_inference_stores(
     max_total_rays: Optional[int] = None,
     max_rays_per_shard: Optional[int] = None,
     seed: int = 0,
+    z_range: Optional[Tuple[float, float]] = None,
     verify_inputs: bool = True,
     overwrite: bool = True,
     z_to_umbilicus_yx: Optional[Callable[[np.ndarray], np.ndarray]] = None,
@@ -460,14 +461,42 @@ def merge_winding_inference_stores(
     Preserves ray-crossing CSR alignment, ``seed_winding``, per-array SHA-256 checksums,
     and canonical manifest ``fingerprint``. Supports exact equal balancing (``balance=True``)
     or proportional subsampling (``weights=[...]``) without upsampling/duplicating rays.
+    When ``z_range=(z_lo, z_hi)`` is supplied, only rays with >= 2 crossings whose crossing
+    z-span overlaps ``[z_lo, z_hi)`` are eligible.
     """
     if not store_dirs:
         raise ValueError("store_dirs must contain at least one store directory")
     if balance and weights is not None:
         raise ValueError("Pass either balance=True or weights=..., not both")
+    z_bounds: Optional[Tuple[float, float]] = None
+    if z_range is not None:
+        z_lo, z_hi = float(z_range[0]), float(z_range[1])
+        if not (math.isfinite(z_lo) and math.isfinite(z_hi) and z_lo < z_hi):
+            raise ValueError(f"z_range must be finite with z_lo < z_hi, got {z_range!r}")
+        z_bounds = (z_lo, z_hi)
+
     paths = [Path(p).resolve() for p in store_dirs]
     stores = [VerifiedCrossingStore(p, verify=verify_inputs) for p in paths]
-    counts = [int(len(s.origin)) for s in stores]
+    eligible_lists: List[np.ndarray] = []
+    for st in stores:
+        if z_bounds is not None:
+            if len(st.origin) == 0:
+                eligible = np.empty(0, dtype=np.int64)
+            else:
+                z_lo, z_hi = z_bounds
+                first_idx = st.offset[:-1]
+                last_idx = np.maximum(st.offset[1:] - 1, first_idx)
+                z_f = st.origin[:, 0] + st.crossing_t[first_idx] * st.step[:, 0]
+                z_l = st.origin[:, 0] + st.crossing_t[last_idx] * st.step[:, 0]
+                eligible = np.flatnonzero(
+                    (np.maximum(z_f, z_l) >= z_lo)
+                    & (np.minimum(z_f, z_l) < z_hi)
+                    & (st.length >= 2)
+                )
+        else:
+            eligible = np.arange(len(st.origin), dtype=np.int64)
+        eligible_lists.append(eligible)
+    counts = [int(el.size) for el in eligible_lists]
 
     if any(c == 0 for c in counts) and (balance or weights is not None):
         raise ValueError("Cannot balance or apply weights when an input store has 0 rays")
@@ -506,11 +535,11 @@ def merge_winding_inference_stores(
     rng = np.random.default_rng(int(seed))
     source_chunks: List[Tuple[str, Dict[str, np.ndarray]]] = []
     source_meta: List[Dict[str, Any]] = []
-    for idx, (p, st, n_avail, n_keep) in enumerate(zip(paths, stores, counts, targets)):
+    for idx, (p, st, eligible, n_avail, n_keep) in enumerate(zip(paths, stores, eligible_lists, counts, targets)):
         if n_keep >= n_avail:
-            keep = np.arange(n_avail, dtype=np.int64)
+            keep = eligible
         else:
-            keep = np.sort(rng.choice(n_avail, size=n_keep, replace=False))
+            keep = eligible[np.sort(rng.choice(n_avail, size=n_keep, replace=False))]
         chunk = _subset_store_arrays(st, keep)
         safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", p.name).strip("_") or f"src{idx}"
         source_chunks.append((f"shard_{idx:04d}_{safe_name}", chunk))
@@ -616,6 +645,8 @@ def merge_winding_inference_stores(
         "seed": int(seed),
         "sources": source_meta,
     }
+    if z_bounds is not None:
+        source_attrs["z_range"] = [float(z_bounds[0]), float(z_bounds[1])]
     manifest: Dict[str, Any] = {
         "artifact_type": ARTIFACT_TYPE,
         "format_version": FORMAT_VERSION,
