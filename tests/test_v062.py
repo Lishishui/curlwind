@@ -107,3 +107,45 @@ def test_merge_z_range_validation_and_empty_error(tmp_path: Path):
 
     with pytest.raises(ValueError, match="0 rays"):
         merge_winding_inference_stores([s_a, s_b], tmp_path / "empty", balance=True, z_range=(90.0, 120.0))
+
+
+def test_resample_to_polar_per_z_matches_full_3d_map_coordinates():
+    from scipy.ndimage import map_coordinates
+
+    from curlwind.io_s3 import Umbilicus
+    from curlwind.polar import resample_to_polar
+
+    rng = np.random.default_rng(123)
+    ct_box = rng.integers(0, 255, size=(12, 48, 48), dtype=np.uint8)
+    origin = (100, 0, 0)
+    # Include below-range, exact boundary, interior fractional, exact top, and above-range z planes
+    zs = np.array([99.5, 100.0, 102.3, 107.8, 111.0, 111.4], dtype=np.float64)
+    umb = Umbilicus(zs=np.array([90.0, 120.0]), xs=np.array([24.0, 24.5]), ys=np.array([24.0, 23.5]))
+    slab = resample_to_polar(
+        ct_box,
+        origin,
+        umb,
+        z_values=zs,
+        theta_start=-0.5,
+        theta_end=0.5,
+        dtheta=0.25,
+        r_start=4.0,
+        r_end=14.0,
+        dr=1.0,
+    )
+
+    cx, cy = umb.center_xy(zs)
+    gz = np.broadcast_to((zs - origin[0])[:, None, None], slab.shape)
+    gy = cy[:, None, None] + slab.rs[None, None, :] * np.sin(slab.thetas)[None, :, None] - origin[1]
+    gx = cx[:, None, None] + slab.rs[None, None, :] * np.cos(slab.thetas)[None, :, None] - origin[2]
+    ref = map_coordinates(
+        ct_box.astype(np.float32),
+        np.stack([gz, gy, gx], axis=0),
+        order=1,
+        mode="constant",
+        cval=0.0,
+    ).astype(np.float32)
+
+    assert np.allclose(slab.ct, ref, atol=1e-5)
+    assert np.all(slab.ct[0] == 0.0)
+    assert np.all(slab.ct[-1] == 0.0)

@@ -250,6 +250,9 @@ def extract_streaming(
             lasagna_polar=las_polar,
             theta_wraps=full_circle,
         )
+        del ct_box, m7_box, las_polar
+        if collect_gc:
+            gc.collect()
         guide = (
             slab.m7
             if (slab.m7 is not None and modality in ("auto", "ct+m7"))
@@ -323,7 +326,7 @@ def extract_streaming(
         if ws_now > 0.0:
             tile_ws_mb.append(round(ws_now, 1))
 
-        del ct_box, m7_box, las_polar, slab, cv, bf, rays_t
+        del slab, cv, bf, rays_t
         if collect_gc:
             gc.collect()
 

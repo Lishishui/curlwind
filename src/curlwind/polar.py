@@ -45,6 +45,31 @@ class PolarSlab:
         return self.ct.shape
 
 
+def _sample_box_per_z(
+    box: np.ndarray, zs_rel: np.ndarray, gy: np.ndarray, gx: np.ndarray
+) -> np.ndarray:
+    """Trilinearly sample a 3D box per output z-plane without casting the entire volume to float32."""
+    nz = int(box.shape[0])
+    out = np.empty(gy.shape, dtype=np.float32)
+    for k, zk in enumerate(zs_rel):
+        zf = float(zk)
+        if zf < 0.0 or zf > nz - 1:
+            out[k] = 0.0
+            continue
+        i0 = int(math.floor(zf))
+        i1 = min(i0 + 1, nz - 1)
+        sub = box[i0 : i1 + 1].astype(np.float32, copy=False)
+        gz_loc = np.full(gy.shape[1:], zf - i0, dtype=np.float64)
+        out[k] = map_coordinates(
+            sub,
+            np.stack([gz_loc, gy[k], gx[k]], axis=0),
+            order=1,
+            mode="constant",
+            cval=0.0,
+        )
+    return out
+
+
 def resample_to_polar(
     ct_box: np.ndarray,
     box_origin_zyx: Tuple[int, int, int],
@@ -84,20 +109,15 @@ def resample_to_polar(
     sin_t = np.sin(thetas)[None, :, None]
 
     # Sample coordinates inside box
-    gz = np.broadcast_to(zs[:, None, None], (zs.size, ntheta, nr)) - z0
+    zs_rel = zs - z0
     gy = cy[:, None, None] + rs[None, None, :] * sin_t - y0
     gx = cx[:, None, None] + rs[None, None, :] * cos_t - x0
-    coords = np.stack([gz, gy, gx], axis=0)
 
-    ct_pol = map_coordinates(
-        ct_box.astype(np.float32, copy=False), coords, order=1, mode="constant", cval=0.0
-    ).astype(np.float32)
+    ct_pol = _sample_box_per_z(ct_box, zs_rel, gy, gx)
 
     m7_pol = None
     if m7_box is not None:
-        m7_pol = map_coordinates(
-            m7_box.astype(np.float32, copy=False), coords, order=1, mode="constant", cval=0.0
-        ).astype(np.float32)
+        m7_pol = _sample_box_per_z(m7_box, zs_rel, gy, gx)
         m7_pol = np.clip(m7_pol, 0.0, 1.0)
 
     las_cos = las_cos_v = las_gm = las_gm_v = las_nr = las_nt = las_n_v = None
@@ -113,6 +133,8 @@ def resample_to_polar(
         las_nt = np.asarray(lasagna_polar["ntheta"], dtype=np.float32)
         las_n_v = np.asarray(lasagna_polar["norm_valid"], dtype=bool)
     elif lasagna is not None:
+        gz = np.broadcast_to(zs_rel[:, None, None], (zs.size, ntheta, nr))
+        coords = np.stack([gz, gy, gx], axis=0)
         las_cos = map_coordinates(lasagna.cos, coords, order=1, mode="constant", cval=0.0).astype(np.float32)
         las_cos_v = (
             map_coordinates(lasagna.cos_valid.astype(np.float32), coords, order=1, mode="constant", cval=0.0)

@@ -44,8 +44,9 @@ Z0, Z1, DZ = 15308, 15564, 4
 R0, R1, DR = 150.0, 3250.0, 1.0
 NTHETA = 360
 THRESHOLD = 0.75
-TILE_Z_SAMPLES = 16
-OVERLAP_Z_SAMPLES = 4
+TILE_Z_SAMPLES = 12
+OVERLAP_Z_SAMPLES = 3
+BOX_PAD = 2
 MAX_RAYS_PER_SHARD = 50_000
 
 
@@ -217,6 +218,8 @@ def main() -> int:
     ap.add_argument("--out-merged", type=Path, default=None, help="Default: <data-root>/stores/merged_full_r_50_50")
     ap.add_argument("--out-json", type=Path, default=Path("/content/results_phercparis4_full_radius.json"))
     ap.add_argument("--skip-extract", action="store_true", help="Reuse existing --out-store if already built.")
+    ap.add_argument("--tile-z", type=int, default=TILE_Z_SAMPLES, help="Axial z-samples per streaming tile.")
+    ap.add_argument("--overlap-z", type=int, default=OVERLAP_Z_SAMPLES, help="Axial overlap z-samples between tiles.")
     ap.add_argument("--max-workers", type=int, default=16)
     args = ap.parse_args()
 
@@ -238,7 +241,7 @@ def main() -> int:
     else:
         print(
             f"Extracting PHercParis4 full radius z=[{Z0}, {Z1}) dz={DZ}, r=[{R0}, {R1}] dr={DR}, "
-            f"ntheta={NTHETA}, tile_z={TILE_Z_SAMPLES}, overlap_z={OVERLAP_Z_SAMPLES} ...",
+            f"ntheta={NTHETA}, tile_z={args.tile_z}, overlap_z={args.overlap_z}, box_pad={BOX_PAD} ...",
             flush=True,
         )
         ct_vol = S3ZarrVolume(CT_KEY, cache_dir=args.cache_dir, max_workers=args.max_workers)
@@ -256,8 +259,9 @@ def main() -> int:
             modality="ct+lasagna",
             lasagna_cos_sign=1.0,
             full_circle=True,
-            tile_z_samples=TILE_Z_SAMPLES,
-            overlap_z_samples=OVERLAP_Z_SAMPLES,
+            tile_z_samples=args.tile_z,
+            overlap_z_samples=args.overlap_z,
+            box_pad=BOX_PAD,
             threshold=THRESHOLD,
             min_crossings=2,
             include_same_winding=False,
