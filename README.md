@@ -6,6 +6,58 @@
 
 ---
 
+## What's New in v0.6.2 (Full-Radius `r≤3250`, 30,000-Step `fit_spiral.py` CLI & Radial Diagnostics)
+
+`v0.6.2` closes the `r>1550` 0-ray gap identified in `v0.6.1`, executes the **full production-budget `30,000`-step unmodified `ScrollPrize/villa` (`54e1f07`) `fit_spiral.py` CLI** benchmark, and diagnoses the inner-core `r<600` (`cid=16`) error concentration honestly across all four conditions.
+
+- **Full-radius `PHercParis4` (`r=[150, 3250]`, `ct+lasagna`) extraction** ([`benchmarks/results_phercparis4_full_radius.json`](benchmarks/results_phercparis4_full_radius.json), [`notebooks/colab_plan_a_full_radius_30k.ipynb`](notebooks/colab_plan_a_full_radius_30k.ipynb)):
+  - **`curlwind_full_r`**: **`243,795` rays / `1,202,327` crossings**, **`59,618` rays (`24.45%`) at `r>1550`**, `r_min=151.7`, `r_p95=2294.9`, **`r_max=3231.6`** (`49.31%` eligible `Δw>=3`).
+  - **`merged_full_r_50_50`** (`curlwind merge --balance --z-range 15308 15564`): **`67,270` rays / `746,667` crossings**, **`26,314` rays (`39.12%`) at `r>1550`**, `r_max=3217.6` (`74.57%` eligible `Δw>=3`). Both verified unmodified in official `WindingInferenceStore(..., device="cuda", verify=True)`.
+  - **GT coverage vs official 7-GPU neural store**: `r≤1550` (`n=2,281`) union **`607` (`26.61%`)** (`off=101`, `cw=599`, `shared=93`); `r>1550` (`n=148`) union **`31` (`20.95%`)** (`off=20`, `cw=16`, **`shared=5`: both `100%` exact, `cw MAE=0.141` vs `off MAE=0.244`**); `ALL` (`n=2,429`) union **`638` (`26.27%`)**; equal-ray-budget (`N=36,720`, 3 seeds) **`9.43% ± 2.43%` vs `4.98%` (`1.89×`)**.
+- **Engineering upgrades**: `curlwind merge --z-range Z0 Z1` axial ROI filtering (`src/curlwind/export_villa.py`, `cli.py`), per-z `map_coordinates` in `resample_to_polar` (`~36×` lower peak RAM, bit-exact match `max_abs_diff=0.0`), early raw-tile freeing + live chunk/tile streaming progress (`streaming.py`, `io_s3.py`), local Zarr v2 directory support in `S3ZarrVolume`, Ubuntu 22.04 `c-blosc2 v2.15.2` fallback in `scripts/setup_villa_wsl2.sh`, and `eval_by_radius` + `median_abs_err` + `n_err_gt_4` in `benchmarks/run_fit_spiral_wsl2.py`. Unit tests: **40/40** (`36 passed, 4 skipped` CPU / `6/6` CUDA+`villa` & `v0.6.2`).
+
+### 1. Controlled 6-Condition × 3-Seed `10,000`-Step Ablation ([`benchmarks/results_fit_spiral_cli.json`](benchmarks/results_fit_spiral_cli.json))
+
+All 5 `winding_model` conditions share identical `object_store_digest` (`44a11b0d...`); **`0.0` `nonfinite_grad_steps`** across all `18` runs (`180,000` iterations, `lr=3e-5`, zero patches/PCLs/fibers/tracks):
+
+| Condition (`10,000` steps, **3 seeds**) | `r≤1550` MAE / Exact | `r>1550` MAE | `ALL` MAE / P95 | `ALL` Exact / ±1 / Ratio | `Δw≥16` MAE / Exact / ±1 | `shell_err` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`grad_mag`** (dense) | `1.391±0.036` / `26.16%` | **`0.475±0.015`** | `1.335±0.033` / **`3.405`** | `28.35%` / `45.07%` / `1.086` | `2.145` / `5.9%` / `15.7%` | `0.953` |
+| **`official_7gpu_neural`** | `1.375±0.027` / `31.46%` | `0.654±0.022` | `1.331±0.024` / `4.256` | `32.99%` / `50.51%` / `1.060` | `2.203` / `4.7%` / `14.1%` | `0.789` |
+| **`curlwind_v051`** (`r≤1550`) | `1.440±0.041` / `29.75%` | `1.016±0.002` | `1.414±0.038` / `4.630` | `30.57%` / `49.91%` / `1.059` | `2.218` / `8.7%` / `20.6%` | **`0.747`** |
+| **`curlwind_full_r`** (CPU-only, `r≤3250`) | `1.369±0.053` / `31.07%` | `0.682±0.010` *(−32.9%)* | `1.327±0.049` / `4.525` | `32.98%` / `53.60%` / `1.051` | `2.085` / **`10.4%`** / **`28.3%`** | `0.769` |
+| **`merged_50_50`** (`Official+v051`) | `1.363±0.033` / **`32.70%`** | `0.688±0.020` | `1.322±0.030` / `4.611` | **`34.20%`** / `53.37%` / `1.051` | `2.124` / `8.7%` / `23.0%` | `0.845` |
+| **`merged_full_r_50_50`** (`Official+full r`) | **`1.327±0.037`** / `32.11%` | `0.669±0.019` | **`1.286±0.034`** / `4.399` | `34.05%` / **`54.58%`** / **`1.049`** | **`2.044`** / `8.5%` / `26.6%` | `0.837` |
+
+At `10k` steps, expanding `curlwind` to full radius cuts outer `r>1550` MAE by **`−32.9%`** (`1.016 → 0.682`), bringing standalone CPU-only `curlwind_full_r` to parity with the `77.8 GPU-hr` official 7-GPU neural store on `ALL` MAE (`1.327` vs `1.331`) and exact % (`32.98%` vs `32.99%`) while beating it on `±1` (`+3.09` pts), while **`merged_full_r_50_50`** achieves the **lowest `ALL` MAE (`1.286±0.034`)**, **highest `±1` (`54.58%`)**, and **tightest scale ratio (`1.049`)**.
+
+### 2. Full Production-Budget `30,000`-Step Unmodified `fit_spiral.py` CLI (`seed=0`, zero patches, [`benchmarks/results_fit_spiral_cli_30k.json`](benchmarks/results_fit_spiral_cli_30k.json))
+
+| Condition (`30,000` steps, `s=0`) | `dr_final` | `ALL` MAE / MED / P95 | `ALL` Exact / ±1 / Ratio | `r>1550` MAE / Exact | `Δw≥16` MAE / P95 / Exact | `\|err\|>4` (`cid=16`) | `shell_err` / `sym_dir` | Wall |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`grad_mag`** (dense) | **`18.858`** | **`0.837`** / **`0.642`** / **`2.503`** | `42.65%` / **`66.45%`** / **`1.018`** | `0.537` / **`70.95%`** | **`1.079`** / **`2.681`** / `30.1%` | **`0`** | `1.051` / **`1.620`** | `1,192.6 s` |
+| **`official_7gpu_neural`** | `17.085` | `1.322` / `0.885` / `4.888` | `34.95%` / `53.60%` / `1.050` | `0.541` / `58.11%` | `2.116` / `6.504` / `7.8%` | `167` | `0.684` / `2.116` | `1,397.5 s` |
+| **`merged_full_r_50_50`** | `17.086` | `1.405` / `0.771` / `6.273` | `37.26%` / `60.02%` / `1.037` | **`0.535`** / `62.16%` | `2.170` / `8.382` / `14.4%` | `224` | **`0.572`** / `2.129` | `1,502.9 s` |
+| **`curlwind_full_r`** (CPU-only) | `17.218` | `1.541` / `0.648` / `7.970` | **`42.86%`** / `62.70%` / `1.028` | `0.589` / `62.16%` | `2.296` / `10.880` / **`34.8%`** | `249` | `0.579` / `1.870` | `1,405.4 s` |
+
+**Radial breakdown at `30,000` steps (`r_min` of pair, MAE / MED / P95):**
+
+| Condition | `[0, 600)` (`n=1,247`, core) | `[600, 1000)` (`n=611`) | `[1000, 1550)` (`n=423`) | `[1550, 3250]` (`n=148`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`grad_mag`** | **`0.847`** / `0.650` / **`2.64`** | `0.805` / `0.691` / **`1.80`** | `0.958` / `0.717` / `2.85` | **`0.537`** / `0.311` / `2.04` |
+| **`official_7gpu_neural`** | `1.917` / `1.452` / `6.08` | `0.903` / `0.828` / `1.99` | `0.445` / **`0.309`** / `1.45` | `0.541` / `0.406` / **`1.66`** |
+| **`merged_full_r_50_50`** | `2.119` / `1.135` / `8.18` | `0.832` / `0.773` / `1.97` | **`0.435`** / `0.324` / **`1.30`** | **`0.535`** / `0.361` / `1.84` |
+| **`curlwind_full_r`** | `2.402` / `1.024` / `10.57` | **`0.730`** / **`0.619`** / `1.85` | `0.505` / `0.380` / `1.35` | `0.589` / **`0.237`** / `2.33` |
+
+**Honest scientific takeaway**:
+- **Credit where due**: At `30,000` steps in this **zero-patch** setting, dense **`grad_mag`** breaks free (`dr=18.858`), achieving **`0.837` ALL MAE, `2.503` P95, and `0` outliers `>4` wraps** — clearly beating all three `winding_model` stores on mean MAE and worst-case tail!
+- **Root cause shared by ALL three `winding_model` stores**: **100% of `|err| > 4.0` outliers** (`167` official, `224` merged, `249` `curlwind`) concentrate inside a single inner-core crushed collection **`cid=16` (`r < 600`)**, where `winding_model` over-counts wraps (`+0.99` to `+1.44` median bias) and pins `dr ≈ 17.09–17.22`.
+- **Where `curlwind` genuinely shines outside the unanchored core**: In `[1000, 1550)`, **`merged_full_r_50_50` (`0.435`)** and **`curlwind_full_r` (`0.505`)** beat `grad_mag` (`0.958`) by **`~2×`**, in `[600, 1000)` `curlwind_full_r` leads (`0.730`), and overall `curlwind_full_r` reaches the **highest exact integer accuracy (`42.86%`, `34.8%` on `Δw≥16`)**, **`0.648` median error** (matching `grad_mag` `0.642`), and **`0.579` `shell_err`** (`0.572` merged vs `1.051` `grad_mag`). This points directly to combining discrete `winding_model` constraints with `grad_mag` or verified inner-core patch anchors in production runs.
+
+![Full-Radius 10k Ablation & 30k-Step Radial Breakdown](docs/figures/fig10_full_radius_30k.png)
+
+---
+
 ## What's New in v0.6.1 (3-Seed `fit_spiral.py` CLI, First-Class `curlwind merge`, Direct Polar CLI & C++ `pcls.json` Check)
 
 - **3-seed unmodified `ScrollPrize/villa` (`54e1f07`) `fit_spiral.py` CLI benchmark** (`12 × 10,000` steps, default `lr=3e-5`, seeds `0, 1, 2`, zero patches/PCLs/fibers/tracks, native Linux Triton `3.6.0`, **`0.0` `nonfinite_grad_steps` across all `120,000` iterations**), with **in-ROI (`r≤1550`) vs out-of-ROI (`r>1550`)** and **hop-bucket** breakdowns:
@@ -271,7 +323,7 @@ Drop directly into `ScrollPrize/villa/spiral-fitting/fit_spiral.py`:
 - **Severe `m7` sheet mergers in `PHerc0139 R1`**: Under the true official umbilicus window (`14,490` raw pairs), `curlwind v0.4.0` lifts exact Δw from `48.38%` → `64.59%` and cuts `off-by-1+` from `45.71%` → `30.26%`, but tight `4–6 vx` mergers that fuse two wraps into a single peak with no interior CT trough remain an irreducible detection bottleneck without retraining `m7` (tightening the CT ghost guard globally was tested and hurt `R1` exact Δw by `-5.5` to `-8.9` pts).
 - **CT ghost-sheet guard precision vs recall on clean regions**: On `PHerc0139 R2`, the guard lowers combined flag precision (`4.86%`) because bright non-recto debris/lumen ridges trigger extra splits; on CPU L-BFGS-B downstream fit `spacing_gate_1d_plus_raw_same` edges `curlwind_full` by `0.0052` wraps (`0.2603` vs `0.2655`), whereas on PyTorch CUDA Adam `curlwind` reaches **`0.1410`** (`all_pairs`) / **`0.1770`** (`villa_split`). Pass `enable_ct_ghost_guard=False` if clean-region recall is preferred over `off-by-1+` suppression.
 - **1,024-slice GPU fit accuracy (`0.5409` MAE)**: Adding tile-bridged dense `Δw=0` pairs slashed the 15-shard 9.59 mm fit MAE from `0.7666` → **`0.5409`** (`w50` `38.0% → 52.7%`). Further gains on the tall slab are bounded by the embedded `R1` compressed-merger band (`z≈5152..5216`, `0.3990` MAE alone) and coarse `17×24×18` surrogate grid budget.
-- **End-to-end `fit_spiral.py` coverage**: All **5/5** `v0.4.0` stores load unmodified in official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore` (`cuda`, `verify=True`), and `v0.6.0`/`v0.6.1` execute the unmodified `fit_spiral.py` CLI with compiled C++ `vc_object_store` + `vc_reader` + `vc_spiral` and native Linux Triton `3.6.0` inside WSL2 Ubuntu (**3 seeds × `10,000 / 30,000` steps**, zero patches/PCLs/fibers/tracks; full `30,000`-step runs with verified patches remain future work).
+- **End-to-end `fit_spiral.py` coverage**: All **5/5** `v0.4.0` stores load unmodified in official `ScrollPrize/villa/spiral-fitting/winding_supervision.py::WindingInferenceStore` (`cuda`, `verify=True`), and `v0.6.0`–`v0.6.2` execute the unmodified `fit_spiral.py` CLI with compiled C++ `vc_object_store` + `vc_reader` + `vc_spiral` and native Linux Triton `3.6.0` inside WSL2 Ubuntu (3-seed `10,000`-step ablation + full **`30,000`-step** zero-patch `seed=0` runs; multi-seed `30,000`-step runs *with* verified inner-core patch anchors remain future work).
 
 ## License
 

@@ -367,11 +367,13 @@ def _metrics_from_arrays(pred: np.ndarray, dw_gt: np.ndarray) -> Dict[str, Any]:
         return {
             "n": 0,
             "mae": None,
+            "median_abs_err": None,
             "p95": None,
             "exact_0p5": None,
             "within_1p0": None,
             "median_bias": None,
             "median_scale_ratio": None,
+            "n_err_gt_4": 0,
         }
     p_ok = pred[ok]
     g_ok = dw_gt[ok]
@@ -381,11 +383,13 @@ def _metrics_from_arrays(pred: np.ndarray, dw_gt: np.ndarray) -> Dict[str, Any]:
     return {
         "n": int(ok.sum()),
         "mae": float(err.mean()),
+        "median_abs_err": float(np.median(err)),
         "p95": float(np.percentile(err, 95)),
         "exact_0p5": float((err < 0.5).mean()),
         "within_1p0": float((err <= 1.0).mean()),
         "median_bias": float(np.median(signed)),
         "median_scale_ratio": float(np.median(rat)),
+        "n_err_gt_4": int((err > 4.0).sum()),
     }
 
 
@@ -461,6 +465,17 @@ def _eval_ckpt(
         name: _metrics_from_arrays(pred_all[m], gt_all[m])
         for name, m in hop_masks.items()
     }
+    r_min_pair = np.array([min(p["r_a"], p["r_b"]) for p in all_pairs], dtype=np.float64)
+    radius_masks = {
+        "r_0_600": (r_min_pair >= 0.0) & (r_min_pair < 600.0),
+        "r_600_1000": (r_min_pair >= 600.0) & (r_min_pair < 1000.0),
+        "r_1000_1550": (r_min_pair >= 1000.0) & (r_min_pair < 1550.0),
+        "r_1550_plus": r_min_pair >= 1550.0,
+    }
+    eval_by_radius = {
+        name: _metrics_from_arrays(pred_all[m], gt_all[m])
+        for name, m in radius_masks.items()
+    }
 
     with torch.no_grad():
         dr_val = float(model.get_dr_per_winding().item())
@@ -477,6 +492,7 @@ def _eval_ckpt(
         "eval_r_gt_1550": _metrics_from_arrays(pred_rgt, gt_rgt),
         "eval_all_radii": _metrics_from_arrays(pred_all, gt_all),
         "eval_by_hop": eval_by_hop,
+        "eval_by_radius": eval_by_radius,
         "resolved_sample_counts": {k: v for k, v in cfg.items() if k.startswith("sample_count_")},
     }
 
@@ -508,7 +524,7 @@ def _check_pcls_cpp_object_store(pcls_arg: str | None = None) -> Dict[str, Any]:
 
 def _agg_metric_block(blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"n": blocks[0]["n"]}
-    for key in ("mae", "p95", "exact_0p5", "within_1p0", "median_bias", "median_scale_ratio"):
+    for key in ("mae", "median_abs_err", "p95", "exact_0p5", "within_1p0", "median_bias", "median_scale_ratio", "n_err_gt_4"):
         vals = [float(b[key]) for b in blocks if b.get(key) is not None]
         if vals:
             out[f"{key}_mean"] = float(np.mean(vals))
@@ -608,6 +624,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
             sym_vals = [float(r["last_metrics"]["sym_dirichlet_loss"]) for r in runs if "sym_dirichlet_loss" in r["last_metrics"]]
             norm_vals = [float(r["last_metrics"]["dense_normals_loss"]) for r in runs if "dense_normals_loss" in r["last_metrics"]]
             hop_names = list(runs[0]["eval_by_hop"].keys())
+            rad_names = list(runs[0]["eval_by_radius"].keys())
             entry["summary"] = {
                 "n_seeds": len(runs),
                 "dr_final_mean": float(np.mean([r["dr_final"] for r in runs])),
@@ -626,6 +643,10 @@ def cmd_eval(args: argparse.Namespace) -> None:
                 "eval_by_hop": {
                     hn: _agg_metric_block([r["eval_by_hop"][hn] for r in runs])
                     for hn in hop_names
+                },
+                "eval_by_radius": {
+                    rn: _agg_metric_block([r["eval_by_radius"][rn] for r in runs])
+                    for rn in rad_names
                 },
             }
 
