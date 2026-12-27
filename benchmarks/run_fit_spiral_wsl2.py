@@ -268,10 +268,12 @@ def _build_umb_curve_xy(umb_path: Path):
     return zs, ys, xs
 
 
-def _load_gt_pairs(umb_zs, umb_ys, umb_xs) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
+def _load_gt_pairs(
+    umb_zs, umb_ys, umb_xs
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], float]:
     rw = json.loads((DATA_ROOT / "relative_windings.json").read_text(encoding="utf-8"))
     cols = rw.get("collections", rw)
-    all_pairs, r1550_pairs, dr_s = [], [], []
+    all_pairs, r1550_pairs, r_gt_1550_pairs, dr_s = [], [], [], []
     for cid, c in cols.items():
         pts = []
         for _pid, p in c.get("points", {}).items():
@@ -290,16 +292,55 @@ def _load_gt_pairs(umb_zs, umb_ys, umb_xs) -> Tuple[List[Dict[str, Any]], List[D
                 dw = pts[j][0] - pts[i][0]
                 if dw <= 0:
                     continue
-                rec = {"cid": str(cid), "a": pts[i][1], "b": pts[j][1], "dw_gt": dw}
+                rec = {
+                    "cid": str(cid),
+                    "a": pts[i][1],
+                    "b": pts[j][1],
+                    "dw_gt": dw,
+                    "r_a": pts[i][2],
+                    "r_b": pts[j][2],
+                }
                 all_pairs.append(rec)
                 if 150.0 <= pts[i][2] <= 1550.0 and 150.0 <= pts[j][2] <= 1550.0:
                     r1550_pairs.append(rec)
                     if dw >= 3:
                         dr_s.append((pts[j][2] - pts[i][2]) / dw)
-    return r1550_pairs, all_pairs, float(np.median(dr_s))
+                if max(pts[i][2], pts[j][2]) > 1550.0:
+                    r_gt_1550_pairs.append(rec)
+    return r1550_pairs, r_gt_1550_pairs, all_pairs, float(np.median(dr_s))
 
 
-def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) -> Dict[str, Any]:
+def _metrics_from_arrays(pred: np.ndarray, dw_gt: np.ndarray) -> Dict[str, Any]:
+    ok = np.isfinite(pred)
+    if not np.any(ok):
+        return {
+            "n": 0,
+            "mae": None,
+            "p95": None,
+            "exact_0p5": None,
+            "within_1p0": None,
+            "median_bias": None,
+            "median_scale_ratio": None,
+        }
+    p_ok = pred[ok]
+    g_ok = dw_gt[ok]
+    signed = p_ok - g_ok
+    err = np.abs(signed)
+    rat = p_ok / np.maximum(g_ok, 1e-6)
+    return {
+        "n": int(ok.sum()),
+        "mae": float(err.mean()),
+        "p95": float(np.percentile(err, 95)),
+        "exact_0p5": float((err < 0.5).mean()),
+        "within_1p0": float((err <= 1.0).mean()),
+        "median_bias": float(np.median(signed)),
+        "median_scale_ratio": float(np.median(rat)),
+    }
+
+
+def _eval_ckpt(
+    ckpt_path: Path, r1550_pairs, r_gt_1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs
+) -> Dict[str, Any]:
     import torch
     sys.path.insert(0, str(VILLA_DIR))
     import checkpoint_io
@@ -314,7 +355,6 @@ def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) 
     r_box = float(cfg["model_flow_bounds_radius"])
 
     sd = ckpt["spiral_and_transform"]
-    # Infer exact umbilicus tensor length from checkpoint state_dict if present, else compute with z_margin
     if "umbilicus_zyx" in sd:
         umb_t = sd["umbilicus_zyx"].to(device="cuda", dtype=torch.float32)
     else:
@@ -342,7 +382,7 @@ def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) 
     model.load_state_dict(sd, strict=True)
     model.eval()
 
-    def score_pairs(pairs):
+    def predict_pairs(pairs) -> Tuple[np.ndarray, np.ndarray]:
         pa = torch.tensor([p["a"] for p in pairs], dtype=torch.float32, device="cuda")
         pb = torch.tensor([p["b"] for p in pairs], dtype=torch.float32, device="cuda")
         dw_gt = np.array([p["dw_gt"] for p in pairs], dtype=np.float64)
@@ -354,17 +394,22 @@ def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) 
             th, _r, sh = sample_spiral.get_theta_and_radii(sp[..., 1:], dr)
             unw, _ = sample_spiral.unwrap_shifted_radii(th, sh, dr, dim=-1)
             dw_pred = ((unw[:, 1] - unw[:, 0]) / dr).cpu().numpy()
-        ok = np.isfinite(dw_pred)
-        err = np.abs(dw_pred[ok] - dw_gt[ok])
-        rat = dw_pred[ok] / np.maximum(dw_gt[ok], 1e-6)
-        return {
-            "n": int(ok.sum()),
-            "mae": float(err.mean()),
-            "p95": float(np.percentile(err, 95)),
-            "exact_0p5": float((err < 0.5).mean()),
-            "within_1p0": float((err <= 1.0).mean()),
-            "median_scale_ratio": float(np.median(rat)),
-        }
+        return dw_pred, dw_gt
+
+    pred_r1550, gt_r1550 = predict_pairs(r1550_pairs)
+    pred_rgt, gt_rgt = predict_pairs(r_gt_1550_pairs)
+    pred_all, gt_all = predict_pairs(all_pairs)
+
+    hop_masks = {
+        "hop_1": gt_all == 1.0,
+        "hop_2_5": (gt_all >= 2.0) & (gt_all <= 5.0),
+        "hop_6_15": (gt_all >= 6.0) & (gt_all <= 15.0),
+        "hop_16_plus": gt_all >= 16.0,
+    }
+    eval_by_hop = {
+        name: _metrics_from_arrays(pred_all[m], gt_all[m])
+        for name, m in hop_masks.items()
+    }
 
     with torch.no_grad():
         dr_val = float(model.get_dr_per_winding().item())
@@ -377,10 +422,47 @@ def _eval_ckpt(ckpt_path: Path, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs) 
         "object_store_digest": (ckpt.get("input_manifest") or {}).get("object_store_digest"),
         "dr_final": dr_val,
         "optimizer_learning_rate": float(cfg["optimizer_learning_rate"]),
-        "eval_r1550": score_pairs(r1550_pairs),
-        "eval_all_radii": score_pairs(all_pairs),
+        "eval_r1550": _metrics_from_arrays(pred_r1550, gt_r1550),
+        "eval_r_gt_1550": _metrics_from_arrays(pred_rgt, gt_rgt),
+        "eval_all_radii": _metrics_from_arrays(pred_all, gt_all),
+        "eval_by_hop": eval_by_hop,
         "resolved_sample_counts": {k: v for k, v in cfg.items() if k.startswith("sample_count_")},
     }
+
+
+def _check_pcls_cpp_object_store() -> Dict[str, Any]:
+    """Verify curlwind's exported pcls.json ingests cleanly into compiled C++ vc_object_store."""
+    pcls_path = Path("/mnt/f/ai/test/curlwind/outputs/pherc0139_1024sl_streaming/pcls.json")
+    if not pcls_path.is_file():
+        return {"checked": False, "reason": f"missing {pcls_path}"}
+    import tempfile
+    from vc_object_store import ObjectStore
+    with tempfile.TemporaryDirectory() as td:
+        dbp = Path(td) / "pcl_audit.vcobj"
+        with ObjectStore.create(str(dbp), author="curlwind-audit") as db:
+            rep = db.ingest_geometry_source(
+                "point_collection",
+                str(pcls_path),
+                coordinate_context={"volume_uuid": "pherc0139-audit", "scale_factor": 1},
+            )
+    probs = rep.get("problems") or []
+    return {
+        "checked": True,
+        "path": "outputs/pherc0139_1024sl_streaming/pcls.json",
+        "ingested": int(rep.get("ingested", 0)),
+        "num_problems": len(probs),
+        "problems": probs[:5],
+    }
+
+
+def _agg_metric_block(blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"n": blocks[0]["n"]}
+    for key in ("mae", "p95", "exact_0p5", "within_1p0", "median_bias", "median_scale_ratio"):
+        vals = [float(b[key]) for b in blocks if b.get(key) is not None]
+        if vals:
+            out[f"{key}_mean"] = float(np.mean(vals))
+            out[f"{key}_std"] = float(np.std(vals))
+    return out
 
 
 def _read_metrics_history(path: Path) -> List[Dict[str, Any]]:
@@ -400,14 +482,17 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
     tag_root = RUNS_ROOT / args.tag
     umb_zs, umb_ys, umb_xs = _build_umb_curve_xy(DATA_ROOT / "umbilicus.json")
-    r1550_pairs, all_pairs, dr_gt_median = _load_gt_pairs(umb_zs, umb_ys, umb_xs)
+    r1550_pairs, r_gt_1550_pairs, all_pairs, dr_gt_median = _load_gt_pairs(umb_zs, umb_ys, umb_xs)
 
     villa_sha = subprocess.check_output(
         ["git", "-C", str(VILLA_DIR.parent), "rev-parse", "HEAD"], text=True
     ).strip()
 
+    pcls_check = _check_pcls_cpp_object_store()
+    print(f"C++ vc_object_store pcls.json check: {pcls_check}", flush=True)
+
     results: Dict[str, Any] = {
-        "schema": "curlwind_fit_spiral_cli_v1",
+        "schema": "curlwind_fit_spiral_cli_v2",
         "villa_commit": villa_sha,
         "python_version": sys.version.split()[0],
         "torch_version": torch.__version__,
@@ -417,7 +502,9 @@ def cmd_eval(args: argparse.Namespace) -> None:
         "roi": {"z_begin": Z_BEGIN, "z_end": Z_END, "r_max_flow_bounds": 3200},
         "dr_true_gt_median": dr_gt_median,
         "n_gt_r_le_1550": len(r1550_pairs),
+        "n_gt_r_gt_1550": len(r_gt_1550_pairs),
         "n_gt_all_radii": len(all_pairs),
+        "vc_object_store_pcls_check": pcls_check,
         "tag": args.tag,
         "conditions": {},
     }
@@ -432,7 +519,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
         cond = meta["condition"]
         print(f"Evaluating {run_dir.name} ...", flush=True)
-        ev = _eval_ckpt(ckpt_file, r1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs)
+        ev = _eval_ckpt(ckpt_file, r1550_pairs, r_gt_1550_pairs, all_pairs, umb_zs, umb_ys, umb_xs)
         hist = _read_metrics_history(run_dir / "metrics.jsonl")
         log_txt = (run_dir / "fit_spiral.log").read_text(encoding="utf-8", errors="replace") if (run_dir / "fit_spiral.log").is_file() else ""
         store_manifest_info = None
@@ -457,6 +544,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         print(
             f"  [{cond} s={meta['seed']}] steps={ev['completed_iterations']} dr={ev['dr_final']:.3f} "
             f"r<=1550 MAE={ev['eval_r1550']['mae']:.3f} ex={ev['eval_r1550']['exact_0p5']*100:.1f}% | "
+            f"r>1550 MAE={ev['eval_r_gt_1550']['mae']:.3f} | "
             f"ALL MAE={ev['eval_all_radii']['mae']:.3f} ex={ev['eval_all_radii']['exact_0p5']*100:.1f}% "
             f"rat={ev['eval_all_radii']['median_scale_ratio']:.3f} wall={meta['wall_seconds']:.1f}s",
             flush=True,
@@ -465,17 +553,29 @@ def cmd_eval(args: argparse.Namespace) -> None:
     for cond, entry in results["conditions"].items():
         runs = entry["runs"]
         if len(runs) > 1:
+            shell_vals = [float(r["last_metrics"]["shell_outer_error_mean"]) for r in runs if "shell_outer_error_mean" in r["last_metrics"]]
+            sym_vals = [float(r["last_metrics"]["sym_dirichlet_loss"]) for r in runs if "sym_dirichlet_loss" in r["last_metrics"]]
+            norm_vals = [float(r["last_metrics"]["dense_normals_loss"]) for r in runs if "dense_normals_loss" in r["last_metrics"]]
+            hop_names = list(runs[0]["eval_by_hop"].keys())
             entry["summary"] = {
+                "n_seeds": len(runs),
                 "dr_final_mean": float(np.mean([r["dr_final"] for r in runs])),
                 "dr_final_std": float(np.std([r["dr_final"] for r in runs])),
-                "r1550_mae_mean": float(np.mean([r["eval_r1550"]["mae"] for r in runs])),
-                "r1550_mae_std": float(np.std([r["eval_r1550"]["mae"] for r in runs])),
-                "r1550_exact_mean": float(np.mean([r["eval_r1550"]["exact_0p5"] for r in runs])),
-                "all_mae_mean": float(np.mean([r["eval_all_radii"]["mae"] for r in runs])),
-                "all_mae_std": float(np.std([r["eval_all_radii"]["mae"] for r in runs])),
-                "all_exact_mean": float(np.mean([r["eval_all_radii"]["exact_0p5"] for r in runs])),
-                "all_ratio_mean": float(np.mean([r["eval_all_radii"]["median_scale_ratio"] for r in runs])),
+                "shell_outer_error_mean_mean": float(np.mean(shell_vals)) if shell_vals else None,
+                "shell_outer_error_mean_std": float(np.std(shell_vals)) if shell_vals else None,
+                "sym_dirichlet_loss_mean": float(np.mean(sym_vals)) if sym_vals else None,
+                "sym_dirichlet_loss_std": float(np.std(sym_vals)) if sym_vals else None,
+                "dense_normals_loss_mean": float(np.mean(norm_vals)) if norm_vals else None,
+                "dense_normals_loss_std": float(np.std(norm_vals)) if norm_vals else None,
                 "wall_seconds_mean": float(np.mean([r["wall_seconds"] for r in runs])),
+                "wall_seconds_std": float(np.std([r["wall_seconds"] for r in runs])),
+                "eval_r1550": _agg_metric_block([r["eval_r1550"] for r in runs]),
+                "eval_r_gt_1550": _agg_metric_block([r["eval_r_gt_1550"] for r in runs]),
+                "eval_all_radii": _agg_metric_block([r["eval_all_radii"] for r in runs]),
+                "eval_by_hop": {
+                    hn: _agg_metric_block([r["eval_by_hop"][hn] for r in runs])
+                    for hn in hop_names
+                },
             }
 
     out_path = Path(args.out)

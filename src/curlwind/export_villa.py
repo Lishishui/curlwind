@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -283,7 +284,7 @@ class VerifiedCrossingStore:
         if manifest.get("fingerprint") != _manifest_fingerprint(manifest):
             raise ValueError("winding-inference manifest fingerprint mismatch")
 
-        origins, steps, ts, lvs = [], [], [], []
+        origins, steps, ts, lvs, sws = [], [], [], [], []
         offsets = [np.array([0], dtype=np.int64)]
         c_base = 0
         for shard in manifest["shards"]:
@@ -301,6 +302,7 @@ class VerifiedCrossingStore:
             steps.append(s)
             ts.append(ct)
             lvs.append(cl)
+            sws.append(sw)
             offsets.append(lo[1:].astype(np.int64) + c_base)
             c_base += int(lo[-1])
 
@@ -309,6 +311,7 @@ class VerifiedCrossingStore:
         self.step = np.concatenate(steps).astype(np.float32) if steps else np.empty((0, 3), np.float32)
         self.crossing_t = np.concatenate(ts).astype(np.float32) if ts else np.empty(0, np.float32)
         self.crossing_level = np.concatenate(lvs).astype(np.int32) if lvs else np.empty(0, np.int32)
+        self.seed_winding = np.concatenate(sws).astype(np.int16) if sws else np.empty(0, np.int16)
         self.offset = np.concatenate(offsets)
         if len(self.offset) != len(self.origin) + 1 or int(self.offset[-1]) != len(self.crossing_t):
             raise ValueError("winding-inference crossing offsets disagree with arrays")
@@ -400,6 +403,240 @@ class VerifiedCrossingStore:
         p1 = self.origin[rays] + ts * self.step[rays]
         tg = (self.crossing_level[s_flat] - self.crossing_level[f_flat]).astype(np.float32) * self.orientation[rays]
         return np.stack([p0, p1], axis=1).astype(np.float32), tg.astype(np.float32)
+
+
+def _subset_store_arrays(
+    store: VerifiedCrossingStore, keep_idx: np.ndarray
+) -> Dict[str, np.ndarray]:
+    """Extract a ray-index subset preserving CSR crossing alignment and seed_winding."""
+    keep = np.asarray(keep_idx, dtype=np.int64)
+    if keep.size == 0:
+        return {
+            "origin": np.empty((0, 3), dtype=np.float32),
+            "step": np.empty((0, 3), dtype=np.float32),
+            "offset": np.array([0], dtype=np.int64),
+            "crossing_t": np.empty(0, dtype=np.float32),
+            "crossing_level": np.empty(0, dtype=np.int16),
+            "seed_winding": np.empty(0, dtype=np.int16),
+        }
+    lo = store.offset
+    lens = lo[keep + 1] - lo[keep]
+    total_c = int(lens.sum())
+    ct_out = np.empty(total_c, dtype=np.float32)
+    lv_out = np.empty(total_c, dtype=np.int16)
+    pos = 0
+    for ri, length in zip(keep.tolist(), lens.tolist()):
+        a, b = int(lo[ri]), int(lo[ri + 1])
+        ct_out[pos : pos + length] = store.crossing_t[a:b]
+        lv_out[pos : pos + length] = store.crossing_level[a:b].astype(np.int16, copy=False)
+        pos += length
+    offs_out = np.concatenate([np.array([0], dtype=np.int64), np.cumsum(lens, dtype=np.int64)])
+    return {
+        "origin": store.origin[keep].astype(np.float32, copy=False),
+        "step": store.step[keep].astype(np.float32, copy=False),
+        "offset": offs_out,
+        "crossing_t": ct_out,
+        "crossing_level": lv_out,
+        "seed_winding": store.seed_winding[keep].astype(np.int16, copy=False),
+    }
+
+
+def merge_winding_inference_stores(
+    store_dirs: Sequence[str | Path],
+    output_dir: str | Path,
+    *,
+    weights: Optional[Sequence[float]] = None,
+    balance: bool = False,
+    max_rays_per_store: Optional[int] = None,
+    max_total_rays: Optional[int] = None,
+    max_rays_per_shard: Optional[int] = None,
+    seed: int = 0,
+    verify_inputs: bool = True,
+    overwrite: bool = True,
+    z_to_umbilicus_yx: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """Merge multiple native ``winding_inference_crossings`` v1 stores into one verified store.
+
+    Preserves ray-crossing CSR alignment, ``seed_winding``, per-array SHA-256 checksums,
+    and canonical manifest ``fingerprint``. Supports exact equal balancing (``balance=True``)
+    or proportional subsampling (``weights=[...]``) without upsampling/duplicating rays.
+    """
+    if not store_dirs:
+        raise ValueError("store_dirs must contain at least one store directory")
+    if balance and weights is not None:
+        raise ValueError("Pass either balance=True or weights=..., not both")
+    paths = [Path(p).resolve() for p in store_dirs]
+    stores = [VerifiedCrossingStore(p, verify=verify_inputs) for p in paths]
+    counts = [int(len(s.origin)) for s in stores]
+
+    if any(c == 0 for c in counts) and (balance or weights is not None):
+        raise ValueError("Cannot balance or apply weights when an input store has 0 rays")
+
+    if weights is not None:
+        if len(weights) != len(stores):
+            raise ValueError(f"Expected {len(stores)} weights, got {len(weights)}")
+        w_arr = np.asarray(weights, dtype=np.float64)
+        if not np.all(np.isfinite(w_arr)) or np.any(w_arr <= 0.0):
+            raise ValueError("weights must be finite and strictly positive")
+        w_norm = w_arr / w_arr.sum()
+        # Largest feasible total without upsampling any input store.
+        max_feasible = min(c / w for c, w in zip(counts, w_norm.tolist()))
+        if max_rays_per_store is not None:
+            max_feasible = min(max_feasible, float(max_rays_per_store) / float(w_norm.max()))
+        if max_total_rays is not None:
+            max_feasible = min(max_feasible, float(max_total_rays))
+        targets = [max(0, min(c, int(math.floor(max_feasible * w)))) for c, w in zip(counts, w_norm.tolist())]
+    elif balance:
+        cap = min(counts)
+        if max_rays_per_store is not None:
+            cap = min(cap, int(max_rays_per_store))
+        if max_total_rays is not None:
+            cap = min(cap, int(max_total_rays) // len(stores))
+        targets = [cap for _ in counts]
+    else:
+        targets = [
+            min(c, int(max_rays_per_store)) if max_rays_per_store is not None else c
+            for c in counts
+        ]
+        if max_total_rays is not None and sum(targets) > int(max_total_rays):
+            tot = sum(targets)
+            scale = float(max_total_rays) / float(tot)
+            targets = [int(math.floor(t * scale)) for t in targets]
+
+    rng = np.random.default_rng(int(seed))
+    source_chunks: List[Tuple[str, Dict[str, np.ndarray]]] = []
+    source_meta: List[Dict[str, Any]] = []
+    for idx, (p, st, n_avail, n_keep) in enumerate(zip(paths, stores, counts, targets)):
+        if n_keep >= n_avail:
+            keep = np.arange(n_avail, dtype=np.int64)
+        else:
+            keep = np.sort(rng.choice(n_avail, size=n_keep, replace=False))
+        chunk = _subset_store_arrays(st, keep)
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", p.name).strip("_") or f"src{idx}"
+        source_chunks.append((f"shard_{idx:04d}_{safe_name}", chunk))
+        source_meta.append(
+            {
+                "name": p.name,
+                "path": str(p),
+                "input_fingerprint": st.manifest.get("fingerprint"),
+                "available_rays": int(n_avail),
+                "retained_rays": int(len(keep)),
+                "retained_crossings": int(len(chunk["crossing_t"])),
+            }
+        )
+
+    # Optionally re-shard across max_rays_per_shard
+    shard_groups: List[Tuple[str, Dict[str, np.ndarray]]] = []
+    if max_rays_per_shard is not None and int(max_rays_per_shard) > 0:
+        cap = int(max_rays_per_shard)
+        # Concatenate once in order, then slice into uniform shards
+        all_o = np.concatenate([c["origin"] for _, c in source_chunks], axis=0)
+        all_s = np.concatenate([c["step"] for _, c in source_chunks], axis=0)
+        all_ct = np.concatenate([c["crossing_t"] for _, c in source_chunks], axis=0)
+        all_lv = np.concatenate([c["crossing_level"] for _, c in source_chunks], axis=0)
+        all_sw = np.concatenate([c["seed_winding"] for _, c in source_chunks], axis=0)
+        offs = [np.array([0], dtype=np.int64)]
+        cb = 0
+        for _, c in source_chunks:
+            offs.append(c["offset"][1:] + cb)
+            cb += int(c["offset"][-1])
+        all_off = np.concatenate(offs)
+        n_all = len(all_o)
+        for s_idx, r0 in enumerate(range(0, n_all, cap)):
+            r1 = min(n_all, r0 + cap)
+            c0, c1 = int(all_off[r0]), int(all_off[r1])
+            shard_groups.append(
+                (
+                    f"shard_{s_idx:04d}",
+                    {
+                        "origin": all_o[r0:r1],
+                        "step": all_s[r0:r1],
+                        "offset": all_off[r0 : r1 + 1] - c0,
+                        "crossing_t": all_ct[c0:c1],
+                        "crossing_level": all_lv[c0:c1],
+                        "seed_winding": all_sw[r0:r1],
+                    },
+                )
+            )
+    else:
+        shard_groups = source_chunks
+
+    t0 = time.monotonic()
+    out = Path(output_dir).resolve()
+    if out.exists():
+        if not overwrite:
+            raise FileExistsError(f"Output store already exists: {out}")
+        shutil.rmtree(out)
+    tmp = out.parent / f".{out.name}.tmp.{os.getpid()}"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    coord_space = stores[0].manifest.get("coordinate_space", "reference zarr scale-0 voxels")
+    shard_manifests: List[Dict[str, Any]] = []
+    total_rays = 0
+    total_crossings = 0
+    for s_name, chunk in shard_groups:
+        sd = tmp / s_name
+        sd.mkdir(parents=True, exist_ok=True)
+        arrays = {
+            "ray_origin_zyx": _save_array(sd, "ray_origin_zyx", chunk["origin"]),
+            "ray_step_zyx": _save_array(sd, "ray_step_zyx", chunk["step"]),
+            "crossing_offsets": _save_array(sd, "crossing_offsets", chunk["offset"]),
+            "crossing_t": _save_array(sd, "crossing_t", chunk["crossing_t"]),
+            "crossing_level": _save_array(sd, "crossing_level", chunk["crossing_level"]),
+            "seed_winding": _save_array(sd, "seed_winding", chunk["seed_winding"]),
+        }
+        lengths = np.diff(chunk["offset"])
+        nr = int(len(chunk["origin"]))
+        nc = int(len(chunk["crossing_t"]))
+        sm = {
+            "name": s_name,
+            "source_signature": {"generator": "curlwind.merge"},
+            "num_source_rays": nr,
+            "num_available_rays": nr,
+            "num_retained_rays": nr,
+            "num_crossings": nc,
+            "crossings_per_ray": {
+                "min": int(lengths.min()) if lengths.size else 0,
+                "median": float(np.median(lengths)) if lengths.size else 0.0,
+                "max": int(lengths.max()) if lengths.size else 0,
+            },
+            "arrays": arrays,
+        }
+        (sd / "manifest.json").write_text(json.dumps(sm, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        shard_manifests.append(sm)
+        total_rays += nr
+        total_crossings += nc
+
+    source_attrs: Dict[str, Any] = {
+        "generator": "curlwind.merge_winding_inference_stores",
+        "balance": bool(balance),
+        "weights": [float(w) for w in weights] if weights is not None else None,
+        "seed": int(seed),
+        "sources": source_meta,
+    }
+    manifest: Dict[str, Any] = {
+        "artifact_type": ARTIFACT_TYPE,
+        "format_version": FORMAT_VERSION,
+        "coordinate_order": "zyx",
+        "coordinate_space": coord_space,
+        "source_cache": f"merged({len(source_meta)} stores, seed={int(seed)}, balance={bool(balance)})",
+        "source_identity": _canonical_digest(source_attrs),
+        "source_attributes": source_attrs,
+        "num_rays": int(total_rays),
+        "num_crossings": int(total_crossings),
+        "shards": shard_manifests,
+        "elapsed_seconds": float(time.monotonic() - t0),
+    }
+    manifest["fingerprint"] = _manifest_fingerprint(manifest)
+    (tmp / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, out)
+
+    ver = verify_winding_inference_store(out, z_to_umbilicus_yx=z_to_umbilicus_yx)
+    ver["num_shards"] = len(shard_manifests)
+    ver["sources"] = source_meta
+    return ver
 
 
 def verify_winding_inference_store(

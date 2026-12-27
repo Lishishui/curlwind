@@ -59,6 +59,7 @@ def resample_to_polar(
     dr: float = 0.5,
     m7_box: Optional[np.ndarray] = None,
     lasagna: Optional[LasagnaSlab] = None,
+    lasagna_polar: Optional[Dict[str, np.ndarray]] = None,
     theta_wraps: bool = False,
 ) -> PolarSlab:
     """Resample 3D Cartesian subvolume(s) onto a regular cylindrical slab (Nz, Ntheta, Nr)."""
@@ -100,7 +101,18 @@ def resample_to_polar(
         m7_pol = np.clip(m7_pol, 0.0, 1.0)
 
     las_cos = las_cos_v = las_gm = las_gm_v = las_nr = las_nt = las_n_v = None
-    if lasagna is not None:
+    expected_shape = (zs.size, ntheta, nr)
+    if lasagna_polar is not None:
+        las_cos = np.asarray(lasagna_polar["cos"], dtype=np.float32)
+        if las_cos.shape != expected_shape:
+            raise ValueError(f"lasagna_polar shape {las_cos.shape} != expected {expected_shape}")
+        las_cos_v = np.asarray(lasagna_polar["cos_valid"], dtype=bool)
+        las_gm = np.asarray(lasagna_polar["grad_mag"], dtype=np.float32)
+        las_gm_v = np.asarray(lasagna_polar["grad_valid"], dtype=bool)
+        las_nr = np.asarray(lasagna_polar["nr"], dtype=np.float32)
+        las_nt = np.asarray(lasagna_polar["ntheta"], dtype=np.float32)
+        las_n_v = np.asarray(lasagna_polar["norm_valid"], dtype=bool)
+    elif lasagna is not None:
         las_cos = map_coordinates(lasagna.cos, coords, order=1, mode="constant", cval=0.0).astype(np.float32)
         las_cos_v = (
             map_coordinates(lasagna.cos_valid.astype(np.float32), coords, order=1, mode="constant", cval=0.0)

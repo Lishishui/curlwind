@@ -18,7 +18,7 @@ from .export_villa import (
     validate_vc3d_point_collections,
     verify_winding_inference_store,
 )
-from .io_s3 import S3ZarrVolume, Umbilicus, load_lasagna_slab
+from .io_s3 import S3ZarrVolume, Umbilicus, sample_lasagna_to_polar
 from .polar import estimate_local_slopes, resample_to_polar
 from .topology import (
     BurgersField,
@@ -170,6 +170,9 @@ def extract_streaming(
         ntheta = max(2, int(round((theta_end - theta_start) / dtheta)) + 1)
         thetas = np.linspace(theta_start, theta_end, ntheta)
 
+    nr = max(4, int(round((r_end - r_start) / dr)) + 1)
+    rs = np.linspace(r_start, r_end, nr)
+
     ct_is_arr = isinstance(ct_source, np.ndarray)
     m7_is_arr = isinstance(m7_source, np.ndarray)
     oz0, oy0, ox0 = (int(v) for v in source_origin_zyx)
@@ -206,7 +209,7 @@ def extract_streaming(
                 assert m7_is_arr and isinstance(m7_source, np.ndarray)
                 m7_raw = m7_source[z_lo_idx:z_hi_idx]
                 m7_box = (m7_raw.astype(np.float32) / 255.0) if m7_raw.dtype == np.uint8 else m7_raw.astype(np.float32, copy=False)
-            las = None
+            las_polar = None
         else:
             cx_t, cy_t = umbilicus.center_xy(z_tile)
             xs_b = cx_t[:, None, None] + np.array([r_start, r_end])[None, None, :] * np.cos(thetas)[None, :, None]
@@ -224,9 +227,11 @@ def extract_streaming(
                 assert isinstance(m7_source, S3ZarrVolume)
                 m7_raw = m7_source.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
                 m7_box = (m7_raw.astype(np.float32) / 255.0) if m7_raw.dtype == np.uint8 else m7_raw.astype(np.float32, copy=False)
-            las = None
+            las_polar = None
             if lasagna_manifest is not None:
-                las = load_lasagna_slab(lasagna_manifest, ct_source.shape, z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
+                las_polar = sample_lasagna_to_polar(
+                    lasagna_manifest, ct_source.shape, z_tile, cy_t, cx_t, thetas, rs
+                )
         io_s += time.perf_counter() - t_io0
 
         t_sv0 = time.perf_counter()
@@ -242,7 +247,7 @@ def extract_streaming(
             r_end=r_end,
             dr=dr,
             m7_box=m7_box,
-            lasagna=las,
+            lasagna_polar=las_polar,
             theta_wraps=full_circle,
         )
         guide = (
@@ -318,7 +323,7 @@ def extract_streaming(
         if ws_now > 0.0:
             tile_ws_mb.append(round(ws_now, 1))
 
-        del ct_box, m7_box, las, slab, cv, bf, rays_t
+        del ct_box, m7_box, las_polar, slab, cv, bf, rays_t
         if collect_gc:
             gc.collect()
 

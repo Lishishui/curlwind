@@ -13,15 +13,16 @@ from .detector import extract_ray_crossings
 from .export_villa import (
     export_vc3d_point_collections,
     export_winding_inference_crossings,
+    merge_winding_inference_stores,
     validate_vc3d_point_collections,
     verify_winding_inference_store,
 )
 from .io_s3 import (
     S3ZarrVolume,
     estimate_umbilicus_from_pyramid,
-    load_lasagna_slab,
     load_transformed_umbilicus,
     load_umbilicus,
+    sample_lasagna_to_polar,
 )
 from .polar import (
     estimate_local_slopes,
@@ -110,12 +111,14 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
     ct_box = ct_vol.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
     m7_box = None
-    las = None
+    las_polar = None
     if args.m7:
         m7_vol = S3ZarrVolume(args.m7)
         m7_box = m7_vol.read_box(z0_b, z1_b, y0_b, y1_b, x0_b, x1_b).astype(np.float32) / 255.0
     if args.lasagna:
-        las = load_lasagna_slab(args.lasagna, ct_vol.shape, z0_b, z1_b, y0_b, y1_b, x0_b, x1_b)
+        nr = max(4, int(round((args.r1 - args.r0) / args.dr)) + 1)
+        rs = np.linspace(args.r0, args.r1, nr)
+        las_polar = sample_lasagna_to_polar(args.lasagna, ct_vol.shape, z_vals, cy, cx, thetas, rs)
 
     slab = resample_to_polar(
         ct_box,
@@ -129,7 +132,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         r_end=args.r1,
         dr=args.dr,
         m7_box=m7_box,
-        lasagna=las,
+        lasagna_polar=las_polar,
         theta_wraps=args.full_circle,
     )
     guide = (
@@ -182,6 +185,29 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_merge(args: argparse.Namespace) -> int:
+    z_fn = None
+    if args.umbilicus:
+        if args.transform:
+            umb = load_transformed_umbilicus(args.umbilicus, args.transform)
+        else:
+            umb = load_umbilicus(args.umbilicus, scale=args.umbilicus_scale)
+        z_fn = umb.center_yx
+    report = merge_winding_inference_stores(
+        args.stores,
+        args.out,
+        weights=args.weights,
+        balance=bool(args.balance),
+        max_rays_per_store=args.max_rays_per_store,
+        max_total_rays=args.max_total_rays,
+        max_rays_per_shard=args.max_rays_per_shard,
+        seed=args.seed,
+        z_to_umbilicus_yx=z_fn,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="curlwind",
@@ -224,6 +250,20 @@ def main() -> int:
     p_ext.add_argument("--overlap-z", type=int, default=0, help="Overlap z-samples between tiles (default: max(2*w_z, 4)).")
     p_ext.add_argument("--out", required=True, help="Output directory for store and pcls.json.")
     p_ext.set_defaults(func=_cmd_extract)
+
+    p_mrg = sub.add_parser("merge", help="Merge multiple winding_inference_crossings v1 stores.")
+    p_mrg.add_argument("--stores", nargs="+", required=True, help="Input store directories to merge.")
+    p_mrg.add_argument("--weights", nargs="+", type=float, default=None, help="Optional per-store positive ray weights.")
+    p_mrg.add_argument("--balance", action="store_true", help="Subsample each input store equally to min(ray_counts).")
+    p_mrg.add_argument("--max-rays-per-store", type=int, default=None)
+    p_mrg.add_argument("--max-total-rays", type=int, default=None)
+    p_mrg.add_argument("--max-rays-per-shard", type=int, default=None)
+    p_mrg.add_argument("--seed", type=int, default=0)
+    p_mrg.add_argument("--umbilicus", default=None)
+    p_mrg.add_argument("--transform", default=None)
+    p_mrg.add_argument("--umbilicus-scale", type=float, default=1.0)
+    p_mrg.add_argument("--out", required=True, help="Output merged store directory.")
+    p_mrg.set_defaults(func=_cmd_merge)
 
     args = parser.parse_args()
     return int(args.func(args))

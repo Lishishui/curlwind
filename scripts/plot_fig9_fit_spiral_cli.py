@@ -1,4 +1,4 @@
-"""Generate Figure 9: Unmodified ScrollPrize/villa fit_spiral.py CLI end-to-end (WSL2 + vc_object_store + Triton)."""
+"""Generate Figure 9: 3-seed unmodified ScrollPrize/villa fit_spiral.py CLI end-to-end (WSL2 + C++ vc_object_store + Triton)."""
 
 from __future__ import annotations
 
@@ -33,12 +33,30 @@ COLORS = {
 }
 
 
+def _stat(entry: dict, block: str, metric: str) -> tuple[float, float]:
+    s = entry.get("summary")
+    if s and block in s and f"{metric}_mean" in s[block]:
+        return float(s[block][f"{metric}_mean"]), float(s[block][f"{metric}_std"])
+    vals = [float(r[block][metric]) for r in entry["runs"]]
+    return float(np.mean(vals)), float(np.std(vals))
+
+
+def _hop_stat(entry: dict, hop: str, metric: str) -> tuple[float, float]:
+    s = entry.get("summary")
+    if s and "eval_by_hop" in s and hop in s["eval_by_hop"]:
+        b = s["eval_by_hop"][hop]
+        return float(b[f"{metric}_mean"]), float(b[f"{metric}_std"])
+    vals = [float(r["eval_by_hop"][hop][metric]) for r in entry["runs"]]
+    return float(np.mean(vals)), float(np.std(vals))
+
+
 def main() -> None:
     data = json.loads(RESULTS.read_text(encoding="utf-8"))
     conds = [c for c in ORDER if c in data["conditions"]]
+    n_seeds = len(data["conditions"][conds[0]]["runs"])
     steps = data["conditions"][conds[0]]["runs"][0]["steps"]
-    dr_gt = data["dr_true_gt_median"]
     n_r1550 = data["n_gt_r_le_1550"]
+    n_rgt = data.get("n_gt_r_gt_1550", 148)
     n_all = data["n_gt_all_radii"]
 
     plt.rcParams.update({
@@ -50,50 +68,54 @@ def main() -> None:
         "figure.facecolor": "white",
     })
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.5))
     fig.suptitle(
-        f"Unmodified ScrollPrize/villa ({data['villa_commit'][:7]}) fit_spiral.py CLI — PHercParis4 (z=15308–15564, {steps:,} steps)\n"
+        f"Unmodified ScrollPrize/villa ({data['villa_commit'][:7]}) fit_spiral.py CLI — PHercParis4 (z=15308–15564, {steps:,} steps, {n_seeds} seeds)\n"
         f"WSL2 Ubuntu · C++ vc_object_store + vc_reader + vc_spiral · PyTorch {data['torch_version']} · Triton {data['triton_version']} · {data['cuda_device']}",
-        fontsize=11.5,
+        fontsize=11.3,
         fontweight="bold",
         y=0.985,
     )
 
-    # Panel A: Held-out GT MAE (r<=1550 vs ALL radii)
-    ax = axes[0, 0]
     x = np.arange(len(conds))
     w = 0.36
-    mae_r = [data["conditions"][c]["runs"][0]["eval_r1550"]["mae"] for c in conds]
-    mae_a = [data["conditions"][c]["runs"][0]["eval_all_radii"]["mae"] for c in conds]
-    b1 = ax.bar(x - w / 2, mae_r, w, label=f"r ≤ 1550 (n={n_r1550:,})", color=[COLORS[c] for c in conds], edgecolor="white")
-    b2 = ax.bar(x + w / 2, mae_a, w, label=f"ALL radii (n={n_all:,})", color=[COLORS[c] for c in conds], alpha=0.55, edgecolor="#222", linewidth=0.6)
-    ymax = max(mae_r + mae_a) * 1.24
+    err_kw = dict(ecolor="#222", elinewidth=1.0, capsize=3, capthick=1.0)
+
+    # Panel A: Held-out GT MAE (r<=1550 vs ALL radii, mean ± std)
+    ax = axes[0, 0]
+    mr = [_stat(data["conditions"][c], "eval_r1550", "mae") for c in conds]
+    ma = [_stat(data["conditions"][c], "eval_all_radii", "mae") for c in conds]
+    b1 = ax.bar(x - w / 2, [v[0] for v in mr], w, yerr=[v[1] for v in mr], error_kw=err_kw,
+                label=f"r ≤ 1550 (n={n_r1550:,})", color=[COLORS[c] for c in conds], edgecolor="white")
+    b2 = ax.bar(x + w / 2, [v[0] for v in ma], w, yerr=[v[1] for v in ma], error_kw=err_kw,
+                label=f"ALL radii (n={n_all:,})", color=[COLORS[c] for c in conds], alpha=0.55, edgecolor="#222", linewidth=0.6)
+    ymax = max(v[0] + v[1] for v in mr + ma) * 1.28
     ax.set_ylim(0, ymax)
-    for rect in b1:
-        h = rect.get_height()
-        ax.text(rect.get_x() + rect.get_width() / 2, h + ymax * 0.015, f"{h:.2f}", ha="center", va="bottom", fontsize=8)
-    for rect in b2:
-        h = rect.get_height()
-        ax.text(rect.get_x() + rect.get_width() / 2, h + ymax * 0.015, f"{h:.2f}", ha="center", va="bottom", fontsize=8)
+    for rect, (mu, sd) in zip(b1, mr):
+        ax.text(rect.get_x() + rect.get_width() / 2, mu + sd + ymax * 0.015, f"{mu:.2f}", ha="center", va="bottom", fontsize=7.8)
+    for rect, (mu, sd) in zip(b2, ma):
+        ax.text(rect.get_x() + rect.get_width() / 2, mu + sd + ymax * 0.015, f"{mu:.2f}", ha="center", va="bottom", fontsize=7.8)
     ax.set_xticks(x, [LABELS[c] for c in conds], fontsize=8.5)
     ax.set_ylabel("Held-out GT MAE (wraps) ↓")
-    ax.set_title("A. Held-Out Relative-Winding Error (Lower is Better)")
-    ax.legend(frameon=False, fontsize=8.5, loc="upper right")
+    ax.set_title(f"A. Held-Out Winding Error ({n_seeds}-Seed Mean ± Std)")
+    ax.legend(frameon=False, fontsize=8.3, loc="upper right", ncol=2)
     ax.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # Panel B: Exact integer accuracy (<0.5 wraps) & Scale Ratio annotation
+    # Panel B: Exact integer accuracy (<0.5 wraps) & Scale Ratio (mean ± std)
     ax = axes[0, 1]
-    ex_r = [data["conditions"][c]["runs"][0]["eval_r1550"]["exact_0p5"] * 100.0 for c in conds]
-    ex_a = [data["conditions"][c]["runs"][0]["eval_all_radii"]["exact_0p5"] * 100.0 for c in conds]
-    rats = [data["conditions"][c]["runs"][0]["eval_all_radii"]["median_scale_ratio"] for c in conds]
-    b1 = ax.bar(x - w / 2, ex_r, w, label=f"r ≤ 1550 (n={n_r1550:,})", color=[COLORS[c] for c in conds], edgecolor="white")
-    b2 = ax.bar(x + w / 2, ex_a, w, label=f"ALL radii (n={n_all:,})", color=[COLORS[c] for c in conds], alpha=0.55, edgecolor="#222", linewidth=0.6)
-    ymax_e = max(ex_r + ex_a) * 1.42
+    er = [(v[0] * 100.0, v[1] * 100.0) for v in (_stat(data["conditions"][c], "eval_r1550", "exact_0p5") for c in conds)]
+    ea = [(v[0] * 100.0, v[1] * 100.0) for v in (_stat(data["conditions"][c], "eval_all_radii", "exact_0p5") for c in conds)]
+    rats = [_stat(data["conditions"][c], "eval_all_radii", "median_scale_ratio") for c in conds]
+    b1 = ax.bar(x - w / 2, [v[0] for v in er], w, yerr=[v[1] for v in er], error_kw=err_kw,
+                label=f"r ≤ 1550 (n={n_r1550:,})", color=[COLORS[c] for c in conds], edgecolor="white")
+    b2 = ax.bar(x + w / 2, [v[0] for v in ea], w, yerr=[v[1] for v in ea], error_kw=err_kw,
+                label=f"ALL radii (n={n_all:,})", color=[COLORS[c] for c in conds], alpha=0.55, edgecolor="#222", linewidth=0.6)
+    ymax_e = max(v[0] + v[1] for v in er + ea) * 1.42
     ax.set_ylim(0, ymax_e)
     for i, (r1, r2) in enumerate(zip(b1, b2)):
-        ax.text(r1.get_x() + r1.get_width() / 2, r1.get_height() + ymax_e * 0.015, f"{r1.get_height():.1f}%", ha="center", va="bottom", fontsize=7.8)
-        ax.text(r2.get_x() + r2.get_width() / 2, r2.get_height() + ymax_e * 0.015, f"{r2.get_height():.1f}%", ha="center", va="bottom", fontsize=7.8)
-        ax.text(x[i], ymax_e * 0.84, f"rat={rats[i]:.3f}", ha="center", va="center", fontsize=7.5, color="#333",
+        ax.text(r1.get_x() + r1.get_width() / 2, er[i][0] + er[i][1] + ymax_e * 0.015, f"{er[i][0]:.1f}%", ha="center", va="bottom", fontsize=7.6)
+        ax.text(r2.get_x() + r2.get_width() / 2, ea[i][0] + ea[i][1] + ymax_e * 0.015, f"{ea[i][0]:.1f}%", ha="center", va="bottom", fontsize=7.6)
+        ax.text(x[i], ymax_e * 0.84, f"rat={rats[i][0]:.3f}", ha="center", va="center", fontsize=7.5, color="#333",
                 bbox=dict(boxstyle="round,pad=0.2", fc="#f7f7f7", ec="#cccccc", lw=0.6))
     ax.set_xticks(x, [LABELS[c] for c in conds], fontsize=8.5)
     ax.set_ylabel("Exact (< 0.5 wraps) % ↑")
@@ -101,35 +123,40 @@ def main() -> None:
     ax.legend(frameon=False, fontsize=8.3, loc="upper center", ncol=2)
     ax.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # Panel C: Shell outer error convergence (log scale) from metrics.jsonl
+    # Panel C: In-ROI (r<=1550) vs Out-of-ROI (r>1550) MAE
     ax = axes[1, 0]
-    for c in conds:
-        hist = data["conditions"][c]["runs"][0]["metrics_history"]
-        its = [h["iteration"] for h in hist if "shell_outer_error_mean" in h.get("metrics", {})]
-        vals = [max(h["metrics"]["shell_outer_error_mean"], 1e-2) for h in hist if "shell_outer_error_mean" in h.get("metrics", {})]
-        if its:
-            ax.plot(its, vals, label=SHORT[c], color=COLORS[c], linewidth=1.8, alpha=0.9)
-    ax.set_yscale("log")
-    ax.set_xlabel("Optimization iteration")
-    ax.set_ylabel("Shell outer error mean (vx, log)")
-    ax.set_title("C. Outer-Shell Alignment Convergence (Log Scale)")
-    ax.legend(frameon=False, fontsize=8.5, loc="upper right")
-    ax.grid(True, which="both", linestyle=":", alpha=0.4)
-
-    # Panel D: Final dr_per_winding vs GT median & dense_normals_loss
-    ax = axes[1, 1]
-    drs = [data["conditions"][c]["runs"][0]["dr_final"] for c in conds]
-    bars = ax.bar(x, drs, width=0.52, color=[COLORS[c] for c in conds], edgecolor="white")
-    ax.axhline(dr_gt, color="#c53030", linestyle="--", linewidth=1.6, label=f"GT median dr = {dr_gt:.2f} vx")
-    ax.axhline(16.0, color="#555555", linestyle=":", linewidth=1.2, label="Init dr = 16.00 vx")
-    ax.set_ylim(0, max(dr_gt, max(drs)) * 1.25)
-    for rect in bars:
-        h = rect.get_height()
-        ax.text(rect.get_x() + rect.get_width() / 2, h + dr_gt * 0.02, f"{h:.2f} vx", ha="center", va="bottom", fontsize=8.5)
+    mg = [_stat(data["conditions"][c], "eval_r_gt_1550", "mae") for c in conds]
+    b1 = ax.bar(x - w / 2, [v[0] for v in mr], w, yerr=[v[1] for v in mr], error_kw=err_kw,
+                label=f"In-ROI r ≤ 1550 (n={n_r1550:,})", color=[COLORS[c] for c in conds], edgecolor="white")
+    b2 = ax.bar(x + w / 2, [v[0] for v in mg], w, yerr=[v[1] for v in mg], error_kw=err_kw,
+                label=f"Out-of-ROI r > 1550 (n={n_rgt:,})", color=[COLORS[c] for c in conds], alpha=0.45, hatch="//", edgecolor="#222", linewidth=0.6)
+    ymax_c = max(v[0] + v[1] for v in mr + mg) * 1.28
+    ax.set_ylim(0, ymax_c)
+    for rect, (mu, sd) in zip(b1, mr):
+        ax.text(rect.get_x() + rect.get_width() / 2, mu + sd + ymax_c * 0.015, f"{mu:.2f}", ha="center", va="bottom", fontsize=7.8)
+    for rect, (mu, sd) in zip(b2, mg):
+        ax.text(rect.get_x() + rect.get_width() / 2, mu + sd + ymax_c * 0.015, f"{mu:.2f}", ha="center", va="bottom", fontsize=7.8)
     ax.set_xticks(x, [LABELS[c] for c in conds], fontsize=8.5)
-    ax.set_ylabel("dr_per_winding (L2 vx / wrap)")
-    ax.set_title("D. Final Spiral Pitch vs Held-Out GT Median")
-    ax.legend(frameon=False, fontsize=8.5, loc="upper left")
+    ax.set_ylabel("MAE (wraps) ↓")
+    ax.set_title("C. In-ROI vs Out-of-ROI (curlwind has 0 rays r>1550)")
+    ax.legend(frameon=False, fontsize=8.0, loc="upper left")
+    ax.grid(axis="y", linestyle=":", alpha=0.45)
+
+    # Panel D: Hop-bucket MAE across all radii (ALL GT)
+    ax = axes[1, 1]
+    hops = ["hop_1", "hop_2_5", "hop_6_15", "hop_16_plus"]
+    hop_labels = ["Δw = 1", "Δw = 2–5", "Δw = 6–15", "Δw ≥ 16"]
+    xh = np.arange(len(hops))
+    wh = 0.19
+    offsets = np.linspace(-1.5 * wh, 1.5 * wh, len(conds))
+    for off, c in zip(offsets, conds):
+        vals = [_hop_stat(data["conditions"][c], h, "mae") for h in hops]
+        ax.bar(xh + off, [v[0] for v in vals], wh, yerr=[v[1] for v in vals], error_kw=dict(ecolor="#222", elinewidth=0.8, capsize=2),
+               label=SHORT[c], color=COLORS[c], edgecolor="white")
+    ax.set_xticks(xh, hop_labels, fontsize=8.8)
+    ax.set_ylabel("MAE (wraps) ↓")
+    ax.set_title("D. Held-Out Error by Winding Separation (ALL Radii)")
+    ax.legend(frameon=False, fontsize=8.2, loc="upper left")
     ax.grid(axis="y", linestyle=":", alpha=0.45)
 
     fig.tight_layout(rect=[0, 0.01, 1, 0.925])

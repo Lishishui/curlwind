@@ -483,17 +483,24 @@ def sample_lasagna_to_polar(
     Avoids allocating a huge dense Cartesian upsampled slab when coarse lasagna
     channels (e.g. 4x downsampled) cover a wide scroll diameter.
     """
-    if manifest_key_or_url.startswith(("http://", "https://")):
-        manifest_url = manifest_key_or_url
+    local_manifest = Path(manifest_key_or_url)
+    is_local = local_manifest.is_file()
+    if is_local:
+        doc = json.loads(local_manifest.read_text(encoding="utf-8"))
+        local_parent = local_manifest.parent
+        parent_url = None
     else:
-        manifest_url = f"{DEFAULT_S3_BASE}/{manifest_key_or_url.lstrip('/')}"
-    parent_url = manifest_url.rsplit("/", 1)[0]
-
-    raw = fetch_url_bytes(
-        manifest_url, cache_dir=cache_dir, fallback_cache_dirs=fallback_cache_dirs
-    )
-    assert raw is not None
-    doc = json.loads(raw.decode("utf-8"))
+        if manifest_key_or_url.startswith(("http://", "https://")):
+            manifest_url = manifest_key_or_url
+        else:
+            manifest_url = f"{DEFAULT_S3_BASE}/{manifest_key_or_url.lstrip('/')}"
+        parent_url = manifest_url.rsplit("/", 1)[0]
+        raw = fetch_url_bytes(
+            manifest_url, cache_dir=cache_dir, fallback_cache_dirs=fallback_cache_dirs
+        )
+        assert raw is not None
+        doc = json.loads(raw.decode("utf-8"))
+        local_parent = None
     if int(doc.get("version", 0)) != 2:
         raise ValueError(f"Unsupported lasagna manifest version: {doc.get('version')}")
 
@@ -521,8 +528,9 @@ def sample_lasagna_to_polar(
 
     def _open(ch: str) -> S3ZarrVolume:
         rel = groups[ch]["zarr"].strip("/")
+        loc = str((local_parent / rel).resolve()) if is_local else f"{parent_url}/{rel}"
         return S3ZarrVolume(
-            f"{parent_url}/{rel}",
+            loc,
             cache_dir=cache_dir,
             fallback_cache_dirs=fallback_cache_dirs,
             max_workers=max_workers,
